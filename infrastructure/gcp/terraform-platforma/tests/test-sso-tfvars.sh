@@ -74,16 +74,19 @@ jq -e '.enable_local_users == true' "${MULTI_SOURCE_TFVARS}" >/dev/null \
   || fail "enable_local_users != true in generated tfvars"
 jq -e '.ldap_server == "ldaps://ldap.example.com:636"' "${MULTI_SOURCE_TFVARS}" >/dev/null \
   || fail "ldap_server missing/wrong in generated tfvars"
-jq -e '.htpasswd_content != null and .htpasswd_content != ""' "${MULTI_SOURCE_TFVARS}" >/dev/null \
-  || fail "htpasswd_content missing in generated tfvars"
+jq -e '.htpasswd_provided == true and (has("htpasswd_content") | not)' "${MULTI_SOURCE_TFVARS}" >/dev/null \
+  || fail "htpasswd_provided not set, or htpasswd_content leaked into the generated tfvars"
 jq -e '.sso_admin_users == "alice@example.com;^ops-.*$"' "${MULTI_SOURCE_TFVARS}" >/dev/null \
   || fail "sso_admin_users not passed through verbatim"
 jq -e '.ldap_admin_users == "bob@example.com"' "${MULTI_SOURCE_TFVARS}" >/dev/null \
   || fail "ldap_admin_users not passed through verbatim"
 jq -e '.local_admin_users == "carol"' "${MULTI_SOURCE_TFVARS}" >/dev/null \
   || fail "local_admin_users not passed through verbatim"
-jq -e --arg v "GOCSPX-test-secret-value-123456789" '.google_client_secret == $v' "${MULTI_SOURCE_TFVARS}" >/dev/null \
-  || fail "google_client_secret missing/wrong in generated tfvars"
+jq -e '.google_client_secret_set == true and (has("google_client_secret") | not)' "${MULTI_SOURCE_TFVARS}" >/dev/null \
+  || fail "google_client_secret_set not set, or google_client_secret leaked into the generated tfvars"
+# No secret value in the tfvars (they go to Secret Manager and kubectl).
+grep -q 'GOCSPX-test-secret-value-123456789\|TEST-LICENSE' "${MULTI_SOURCE_TFVARS}" \
+  && fail "a secret value leaked into the generated tfvars"
 jq -e '.ldap_search_rules == ["(uid=%u)|ou=users,dc=example,dc=com"]' "${MULTI_SOURCE_TFVARS}" >/dev/null \
   || fail "ldap_search_rules is not the expected JSON list"
 ok "a multi-source run names every source's variable"
@@ -183,13 +186,13 @@ DISABLED_LOCAL_TFVARS="${TMP}/disabled-local.auto.tfvars.json"
 ) || fail "the disabled-local run did not exit 0"
 jq -e '.enable_local_users == false' "${DISABLED_LOCAL_TFVARS}" >/dev/null \
   || fail "enable_local_users != false in generated tfvars"
-jq -e 'has("htpasswd_content") | not' "${DISABLED_LOCAL_TFVARS}" >/dev/null \
-  || fail "htpasswd_content present although enable_local_users is false"
+jq -e '.htpasswd_provided == false and (has("htpasswd_content") | not)' "${DISABLED_LOCAL_TFVARS}" >/dev/null \
+  || fail "htpasswd_provided set although enable_local_users is false"
 
 jq -e '.enable_local_users == true' "${MULTI_SOURCE_TFVARS}" >/dev/null \
   || fail "enable_local_users != true in the multi-source tfvars"
-jq -e 'has("htpasswd_content")' "${MULTI_SOURCE_TFVARS}" >/dev/null \
-  || fail "htpasswd_content missing although enable_local_users is true"
+jq -e '.htpasswd_provided == true' "${MULTI_SOURCE_TFVARS}" >/dev/null \
+  || fail "htpasswd_provided missing although enable_local_users is true"
 ok "an htpasswd file ships only with the source that advertises it"
 
 # --- A run with no source configured still produces a valid document --------
@@ -272,10 +275,8 @@ cp "${TF_DIR}"/*.tf "${PART_C_WORK}/"
 cat >"${PART_C_WORK}/zz.auto.tfvars.json" <<'EOF'
 {
   "project_id": "test-project",
-  "master_secret_secret_id": "projects/test/secrets/master/versions/1",
   "gcs_bucket": "test-bucket",
-  "filestore_instance_name": "test-fs",
-  "license_key": "TEST-LICENSE"
+  "filestore_instance_name": "test-fs"
 }
 EOF
 
@@ -309,11 +310,11 @@ run "deprecated_selector" {
   variables {
     auth_method          = "ldap"
     google_client_id     = "id-1"
-    google_client_secret = "secret-1"
+    google_client_secret_set = true
     sso_provider         = "google"
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -331,7 +332,7 @@ run "leftover_admin_flag" {
     sso_provider          = "none"
     ldap_server           = ""
     enable_local_users    = false
-    htpasswd_content      = ""
+    htpasswd_provided      = false
     sso_admin_users       = ""
     ldap_admin_users      = ""
     local_admin_users     = ""
@@ -350,7 +351,7 @@ run "local_users_no_file" {
     sso_provider         = "none"
     ldap_server          = ""
     enable_local_users   = true
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -358,7 +359,7 @@ run "local_users_no_file" {
 }
 EOF
 assert_precondition_message "local users with no file" "${RUN_BLOCK}" \
-  "htpasswd_content"
+  "htpasswd_provided"
 
 cat >"${RUN_BLOCK}" <<'EOF'
 run "orphan_htpasswd" {
@@ -368,7 +369,7 @@ run "orphan_htpasswd" {
     sso_provider         = "none"
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = "alice:$2y$05$abc"
+    htpasswd_provided     = true
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -386,7 +387,7 @@ run "orphan_admin_grant" {
     sso_provider         = "none"
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = ""
     ldap_admin_users     = "svc-admin"
     local_admin_users    = ""

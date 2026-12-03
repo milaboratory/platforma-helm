@@ -16,312 +16,322 @@ metadata:
     {{- include "platforma.labels" . | nindent 4 }}
 data:
   job-template.yaml: |
-    apiVersion: workload.codeflare.dev/v1beta2
-    kind: AppWrapper
-    metadata:
-      name: << .JobID >>
-      labels:
-        platforma.bio/job-id: << .JobID >>
-        platforma.bio/resource-id: << .ResourceID >>
-        app.kubernetes.io/managed-by: platforma
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        # Queue label for Kueue - maps Platforma queue to Kueue LocalQueue
-        <<- if eq .PlatformaQueue "ui-tasks" >>
-        kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.uiQueueName" . }}"
-        kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.ui" . }}"
-        <<- else if eq .PlatformaQueue "heavy" >>
-        kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.batchQueueName" . }}"
-        kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.high" . }}"
-        <<- else if eq .PlatformaQueue "medium" >>
-        kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.batchQueueName" . }}"
-        kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.normal" . }}"
-        <<- else >>
-        kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.batchQueueName" . }}"
-        kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.low" . }}"
-        <<- end >>
-      annotations:
-        workload.codeflare.dev.appwrapper/warmupGracePeriodDuration: "30m"
-        workload.codeflare.dev.appwrapper/failureGracePeriodDuration: "30s"
-        workload.codeflare.dev.appwrapper/retryPausePeriodDuration: "45s"
-        workload.codeflare.dev.appwrapper/retryLimit: "0"
-    spec:
-      components:
-        - template:
-            apiVersion: batch/v1
-            kind: Job
-            metadata:
-              name: << .JobID >>
-              labels:
-                platforma.bio/job-id: << .JobID >>
-                platforma.bio/resource-id: << .ResourceID >>
-                app.kubernetes.io/managed-by: platforma
-            spec:
-              backoffLimit: 0  # AppWrapper handles retries
-              ttlSecondsAfterFinished: 3600
-              template:
-                metadata:
-                  annotations:
-                    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
-                  labels:
-                    platforma.bio/job-id: << .JobID >>
-                    platforma.bio/resource-id: << .ResourceID >>
-                    app.kubernetes.io/managed-by: platforma
-                spec:
-                  serviceAccountName: {{ include "platforma.jobServiceAccountName" . }}
-                  # OnRootMismatch: without it kubelet recursively chowns the whole
-                  # workspace PVC on every job pod start. The volume holds hundreds of
-                  # thousands of files, so that walk adds minutes of ContainerCreating
-                  # to each job and serialises across concurrent pods.
-                  securityContext:
-                    runAsNonRoot: true
-                    fsGroup: 1010
-                    fsGroupChangePolicy: OnRootMismatch
-                  restartPolicy: Never
-                  <<- if eq .PlatformaQueue "ui-tasks" >>
-                  {{- /* Every pool pins kubernetes.io/arch: amd64 through platforma.jobNodeSelector:
-                         the job entrypoint (job-wrapper) is built for linux/amd64 only and refuses any
-                         other node, so the scheduler must not offer one. */}}
-                  nodeSelector:
-                    {{- include "platforma.jobNodeSelector" .Values.kueue.pools.ui.nodeSelector | nindent 20 }}
-                  {{- with .Values.kueue.pools.ui.tolerations }}
-                  tolerations:
-                    {{- toYaml . | nindent 20 }}
-                  {{- end }}
-                  <<- else >>
-                  {{- if .Values.kueue.pools.gpu.enabled }}
-                  <<- if and .Resources .Resources.HasGPU >>
-                  nodeSelector:
-                    {{- include "platforma.jobNodeSelector" (dict) | nindent 20 }}
-                  {{- /* GPU job: nodeAffinity routes to GPU nodes by VRAM.
-                         Required Gt: hard minimum — node must have enough VRAM.
-                         Preferred Lt: soft maximum — prefer smaller nodes to avoid waste,
-                         but allow larger ones if nothing smaller is available. */}}
-                  affinity:
-                    nodeAffinity:
-                      requiredDuringSchedulingIgnoredDuringExecution:
-                        nodeSelectorTerms:
-                          - matchExpressions:
-                              - key: platforma.bio/gpu-memory-gib
-                                operator: Gt
-                                values:
-                                  - "<< .Resources.GPUMemoryGiBGt >>"
-                      preferredDuringSchedulingIgnoredDuringExecution:
-                        - weight: 100
-                          preference:
-                            matchExpressions:
-                              - key: platforma.bio/gpu-memory-gib
-                                operator: Lt
-                                values:
-                                  - "<< .Resources.GPUMemoryGiBLt >>"
-                  {{- with .Values.kueue.pools.gpu.tolerations }}
-                  tolerations:
-                    {{- toYaml . | nindent 20 }}
-                  {{- end }}
-                  <<- else >>
-                  nodeSelector:
-                    {{- include "platforma.jobNodeSelector" .Values.kueue.pools.batch.nodeSelector | nindent 20 }}
-                  {{- with .Values.kueue.pools.batch.tolerations }}
-                  tolerations:
-                    {{- toYaml . | nindent 20 }}
-                  {{- end }}
-                  <<- end >>
-                  {{- else }}
-                  nodeSelector:
-                    {{- include "platforma.jobNodeSelector" .Values.kueue.pools.batch.nodeSelector | nindent 20 }}
-                  {{- with .Values.kueue.pools.batch.tolerations }}
-                  tolerations:
-                    {{- toYaml . | nindent 20 }}
-                  {{- end }}
-                  {{- end }}
-                  <<- end >>
-                  containers:
-                    - name: << .ContainerName >>
-                      image: << .Image >>
-                      <<- /* The container command is the backend's choice: job-wrapper, mounted
-                             read-only from the work storage (see the volumeMounts), or - with
-                             --k8s-job-wrapper-legacy, or on a backend without the wrapper - the
-                             job_script.sh entrypoint. */>>
-                      <<- if .Entrypoint >>
-                      command: << toJson .Entrypoint >>
-                      <<- else >>
-                      command: ["/bin/sh"]
-                      args: ["{{ include "platforma.path.scripts" . }}/job_script.sh"]
-                      <<- end >>
-                      workingDir: << .WorkdirAbsPath | quote >>
-                      env:
-                        <<- /* Defaults come first: a block that sets any of these in its own
-                               environment must win, and K8s keeps the last entry for a name.
-                               TMPDIR and TMP are the exception - the backend refuses a command
-                               that sets either, because temporary storage belongs to the
-                               infrastructure the same way the working directory does. */>>
-                        <<- /* A command that asked for a temporary directory gets both TMP and
-                               TMPDIR pointed at it. Old blocks do not request scratch storage
-                               and get old behaviour: TMPDIR not set, TMP points to /tmp mounted
-                               from host FS. */>>
-                        <<- if .TmpdirPath >>
-                        - name: TMP
-                          value: << .TmpdirPath | quote >>
-                        - name: TMPDIR
-                          value: << .TmpdirPath | quote >>
-                        <<- else >>
-                        - name: TMP
-                          value: "/tmp"
-                        <<- end >>
-                        - name: HOME
-                          value: << .HomePath | quote >>
-                        - name: PL_JOB_CMD_AND_ARGS
-                          value: << toShellCmd .Command | quote >>
-                        <<- /* The same command as a JSON array, for job-wrapper: the exact strings
-                               the backend built, which the wrapper execs without any shell
-                               re-parsing them. The shell line above stays for job_script.sh. */>>
-                        - name: PL_JOB_CMD_AND_ARGS_JSON
-                          value: << toJson .Command | quote >>
-                        - name: PL_JOB_WORKDIR
-                          value: << .WorkdirAbsPath >>
-                        <<- if .StdOutRelativePath >>
-                        - name: PL_JOB_STDOUT_PATH
-                          value: << .WorkdirAbsPath >>/<< .StdOutRelativePath >>
-                        <<- end >>
-                        <<- if .StdErrRelativePath >>
-                        - name: PL_JOB_STDERR_PATH
-                          value: << .WorkdirAbsPath >>/<< .StdErrRelativePath >>
-                        <<- end >>
-                        <<- /* The workdir item list reaches the job by path, never by value: a
-                               single env var is capped at MAX_ARG_STRLEN (131072 bytes), which a
-                               workdir of more than ~7300 files exceeds, and execve then fails
-                               with E2BIG before the entrypoint runs. */>>
-                        <<- if .ExpectedItemsFileRelativePath >>
-                        - name: PL_JOB_EXPECTED_ITEMS_FILE
-                          value: << .WorkdirAbsPath >>/<< .ExpectedItemsFileRelativePath >>
-                        <<- end >>
-                        <<- /* The marker is independent of the item list: the runner reads its
-                               absence as an OOM kill, so a job with an empty workdir must still
-                               get one or every failure of it is misread as an OOM. */>>
-                        <<- if .CompletionMarkerRelativePath >>
-                        - name: PL_JOB_COMPLETION_MARKER_PATH
-                          value: << .WorkdirAbsPath >>/<< .CompletionMarkerRelativePath >>
-                        <<- end >>
-                        {{- if .Values.kueue.pools.gpu.enabled }}
-                        <<- if and .Resources .Resources.HasGPU >>
-                        - name: NVIDIA_VISIBLE_DEVICES
-                          value: "all"
-                        - name: NVIDIA_DRIVER_CAPABILITIES
-                          value: "compute,utility"
-                        # These are marker vars consumed by job_script.sh,
-                        # which prepends them to PATH/LD_LIBRARY_PATH at
-                        # container start — preserving image-provided
-                        # entries that a static k8s env value would wipe.
-                        - name: PL_GPU_BIN_PATH
-                          value: "/usr/local/nvidia/bin"
-                        - name: PL_GPU_LIB_PATH
-                          value: "/usr/local/nvidia/lib64:/usr/local/nvidia/lib"
-                        - name: PLATFORMA_GPU_MEMORY
-                          value: "<< .Resources.GPUMemory >>"
-                        <<- end >>
-                        {{- end }}
-                        <<- range .Env >>
-                        - name: << .Name >>
-                          <<- if .SecretKey >>
-                          valueFrom:
-                            secretKeyRef:
-                              name: {{ .Values.jobs.secretName }}
-                              key: << .SecretKey >>
-                          <<- else >>
-                          value: << .Value | quote >>
-                          <<- end >>
-                        <<- end >>
-                      securityContext:
-                        runAsUser: 1010
-                        runAsGroup: 1010
-                        allowPrivilegeEscalation: false
-                        capabilities:
-                          drop: ["ALL"]
-                      <<- if .Resources >>
-                      resources:
-                        requests:
-                          <<- if .Resources.CPU >>
-                          cpu: "<< .Resources.CPU >>"
-                          <<- end >>
-                          <<- if .Resources.Memory >>
-                          memory: "<< .Resources.Memory >>"
-                          <<- end >>
-                          {{- if .Values.kueue.pools.gpu.enabled }}
-                          <<- if .Resources.HasGPU >>
-                          nvidia.com/gpu: "1"
-                          <<- end >>
-                          {{- end }}
-                        limits:
-                          <<- if .Resources.CPU >>
-                          cpu: "<< .Resources.CPU >>"
-                          <<- end >>
-                          <<- if .Resources.Memory >>
-                          memory: "<< .Resources.Memory >>"
-                          <<- end >>
-                          {{- if .Values.kueue.pools.gpu.enabled }}
-                          <<- if .Resources.HasGPU >>
-                          nvidia.com/gpu: "1"
-                          <<- end >>
-                          {{- end }}
-                      <<- end >>
-                      volumeMounts:
-                        - name: workspace
-                          mountPath: << .WorkdirAbsPath >>
-                          subPath: {{ include "platforma.path.workStorageName" . }}/<< .WorkdirRelPath >>
-                        <<- /* job-wrapper, the container command, comes from the directory the
-                               backend staged it in on the work storage: a second, read-only mount
-                               of the workspace volume rather than a copy in each working directory.
-                               The container runs as the user the backend writes with, so a writable
-                               copy could be altered by the job that runs it, and the copy itself
-                               cost a write per job. The backend stages the directory before it
-                               creates any job: kubelet creates a missing subPath source as an empty
-                               directory, and the exec would then fail. */>>
-                        <<- if .JobWrapperDirRelPath >>
-                        - name: workspace
-                          mountPath: /opt/platforma/job-wrapper
-                          subPath: {{ include "platforma.path.workStorageName" . }}/<< .JobWrapperDirRelPath >>
-                          readOnly: true
-                        <<- end >>
-                        - name: job-script
-                          mountPath: {{ include "platforma.path.scripts" . }}/job_script.sh
-                          subPath: job_script.sh
-                          readOnly: true
-                        <<- /* /tmp stays a plain local filesystem on every shape, even when not
-                               pointed by TMP or TMPDIR. Standard place for things that need features
-                               that might be not supported by all filesystems, like named pipes (FIFO). */>>
-                        - name: temp-volume
-                          mountPath: /tmp
-{{- if (include "platforma.job.scratchStorageClass" .) }}
-                        <<- /* The scratch device is mounted AT the command's temporary directory,
-                               so one path serves every deployment: backed by this volume where
-                               the cluster has scratch storage, by the working directory's own
-                               filesystem where it has none. A volume inside the workdir volume -
-                               kubelet creates the subPath target if a workdir predates it. */>>
-                        <<- if and .Resources .Resources.HasScratch >>
-                        - name: scratch-volume
-                          mountPath: << .ScratchPath | quote >>
-                        <<- end >>
-{{- end }}
-                        - name: home-volume
-                          mountPath: << .HomePath >>
-
-                  volumes:
-                    - name: workspace
-                      persistentVolumeClaim:
-                        claimName: {{ include "platforma.workspacePvcName" . }}
-                    - name: job-script
-                      configMap:
-                        name: {{ include "platforma.fullname" . }}-job-script
-                        defaultMode: 0755
-                    - name: temp-volume
-                      emptyDir: {}
-{{- if (include "platforma.job.scratchStorageClass" .) }}
-                    <<- if and .Resources .Resources.HasScratch >>
-                    - name: scratch-volume
-                      {{- include "platforma.job.scratchVolumeSource" . | nindent 22 }}
+    manifest: |
+      apiVersion: workload.codeflare.dev/v1beta2
+      kind: AppWrapper
+      metadata:
+        name: << .JobID >>
+        labels:
+          {{- include "platforma.jobLabels" . | nindent 10 }}
+          app.kubernetes.io/instance: {{ .Release.Name }}
+          # Queue label for Kueue - maps Platforma queue to Kueue LocalQueue
+          <<- if eq .PlatformaQueue "ui-tasks" >>
+          kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.uiQueueName" . }}"
+          kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.ui" . }}"
+          <<- else if eq .PlatformaQueue "heavy" >>
+          kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.batchQueueName" . }}"
+          kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.high" . }}"
+          <<- else if eq .PlatformaQueue "medium" >>
+          kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.batchQueueName" . }}"
+          kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.normal" . }}"
+          <<- else >>
+          kueue.x-k8s.io/queue-name: "{{ include "platforma.kueue.batchQueueName" . }}"
+          kueue.x-k8s.io/priority-class: "{{ include "platforma.kueue.priorityClassName.low" . }}"
+          <<- end >>
+        annotations:
+          workload.codeflare.dev.appwrapper/warmupGracePeriodDuration: "30m"
+          workload.codeflare.dev.appwrapper/failureGracePeriodDuration: "30s"
+          workload.codeflare.dev.appwrapper/retryPausePeriodDuration: "45s"
+          workload.codeflare.dev.appwrapper/retryLimit: "0"
+      spec:
+        components:
+          - template:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: << .JobID >>
+                labels:
+                  {{- include "platforma.jobLabels" . | nindent 18 }}
+              spec:
+                backoffLimit: 0  # AppWrapper handles retries
+                ttlSecondsAfterFinished: 3600
+                template:
+                  metadata:
+                    annotations:
+                      cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+                    labels:
+                      {{- include "platforma.jobLabels" . | nindent 22 }}
+                  spec:
+                    serviceAccountName: {{ include "platforma.jobServiceAccountName" . }}
+                    # OnRootMismatch: without it kubelet recursively chowns the whole
+                    # workspace PVC on every job pod start. The volume holds hundreds of
+                    # thousands of files, so that walk adds minutes of ContainerCreating
+                    # to each job and serialises across concurrent pods.
+                    securityContext:
+                      runAsNonRoot: true
+                      fsGroup: 1010
+                      fsGroupChangePolicy: OnRootMismatch
+                    restartPolicy: Never
+                    <<- if eq .PlatformaQueue "ui-tasks" >>
+                    {{- /* Every pool pins kubernetes.io/arch: amd64 through platforma.jobNodeSelector:
+                           the job entrypoint (job-wrapper) is built for linux/amd64 only and refuses any
+                           other node, so the scheduler must not offer one. */}}
+                    nodeSelector:
+                      {{- include "platforma.jobNodeSelector" .Values.kueue.pools.ui.nodeSelector | nindent 22 }}
+                    {{- with .Values.kueue.pools.ui.tolerations }}
+                    tolerations:
+                      {{- toYaml . | nindent 22 }}
+                    {{- end }}
+                    <<- else >>
+                    {{- if .Values.kueue.pools.gpu.enabled }}
+                    <<- if and .Resources .Resources.HasGPU >>
+                    nodeSelector:
+                      {{- include "platforma.jobNodeSelector" (dict) | nindent 22 }}
+                    {{- /* GPU job: nodeAffinity routes to GPU nodes by VRAM.
+                           Required Gt: hard minimum — node must have enough VRAM.
+                           Preferred Lt: soft maximum — prefer smaller nodes to avoid waste,
+                           but allow larger ones if nothing smaller is available. */}}
+                    affinity:
+                      nodeAffinity:
+                        requiredDuringSchedulingIgnoredDuringExecution:
+                          nodeSelectorTerms:
+                            - matchExpressions:
+                                - key: platforma.bio/gpu-memory-gib
+                                  operator: Gt
+                                  values:
+                                    - "<< .Resources.GPUMemoryGiBGt >>"
+                        preferredDuringSchedulingIgnoredDuringExecution:
+                          - weight: 100
+                            preference:
+                              matchExpressions:
+                                - key: platforma.bio/gpu-memory-gib
+                                  operator: Lt
+                                  values:
+                                    - "<< .Resources.GPUMemoryGiBLt >>"
+                    {{- with .Values.kueue.pools.gpu.tolerations }}
+                    tolerations:
+                      {{- toYaml . | nindent 22 }}
+                    {{- end }}
+                    <<- else >>
+                    nodeSelector:
+                      {{- include "platforma.jobNodeSelector" .Values.kueue.pools.batch.nodeSelector | nindent 22 }}
+                    {{- with .Values.kueue.pools.batch.tolerations }}
+                    tolerations:
+                      {{- toYaml . | nindent 22 }}
+                    {{- end }}
                     <<- end >>
+                    {{- else }}
+                    nodeSelector:
+                      {{- include "platforma.jobNodeSelector" .Values.kueue.pools.batch.nodeSelector | nindent 22 }}
+                    {{- with .Values.kueue.pools.batch.tolerations }}
+                    tolerations:
+                      {{- toYaml . | nindent 22 }}
+                    {{- end }}
+                    {{- end }}
+                    <<- end >>
+                    containers:
+                      - name: main
+                        image: << .Image >>
+                        <<- /* The container command is the backend's choice: job-wrapper, mounted
+                               read-only from the work storage (see the volumeMounts), or - with
+                               --k8s-job-wrapper-legacy, or on a backend without the wrapper - the
+                               job_script.sh entrypoint. */>>
+                        <<- if .Entrypoint >>
+                        command: << toJson .Entrypoint >>
+                        <<- else >>
+                        command: ["/bin/sh"]
+                        args: ["{{ include "platforma.path.scripts" . }}/job_script.sh"]
+                        <<- end >>
+                        workingDir: << .WorkdirAbsPath | quote >>
+                        env:
+                          <<- /* Defaults come first: a block that sets any of these in its own
+                                 environment must win, and K8s keeps the last entry for a name.
+                                 TMPDIR and TMP are the exception - the backend refuses a command
+                                 that sets either, because temporary storage belongs to the
+                                 infrastructure the same way the working directory does. */>>
+                          <<- /* A command that asked for a temporary directory gets both TMP and
+                                 TMPDIR pointed at it. Old blocks do not request scratch storage
+                                 and get old behaviour: TMPDIR not set, TMP points to /tmp mounted
+                                 from host FS. */>>
+                          <<- if .TmpdirPath >>
+                          - name: TMP
+                            value: << .TmpdirPath | quote >>
+                          - name: TMPDIR
+                            value: << .TmpdirPath | quote >>
+                          <<- else >>
+                          - name: TMP
+                            value: "/tmp"
+                          <<- end >>
+                          - name: HOME
+                            value: << .HomePath | quote >>
+                          - name: PL_JOB_CMD_AND_ARGS
+                            value: << toShellCmd .Command | quote >>
+                          <<- /* The same command as a JSON array, for job-wrapper: the exact strings
+                                 the backend built, which the wrapper execs without any shell
+                                 re-parsing them. The shell line above stays for job_script.sh. */>>
+                          - name: PL_JOB_CMD_AND_ARGS_JSON
+                            value: << toJson .Command | quote >>
+                          - name: PL_JOB_WORKDIR
+                            value: << .WorkdirAbsPath >>
+                          <<- if .StdOutRelativePath >>
+                          - name: PL_JOB_STDOUT_PATH
+                            value: << .WorkdirAbsPath >>/<< .StdOutRelativePath >>
+                          <<- end >>
+                          <<- if .StdErrRelativePath >>
+                          - name: PL_JOB_STDERR_PATH
+                            value: << .WorkdirAbsPath >>/<< .StdErrRelativePath >>
+                          <<- end >>
+                          <<- /* The workdir item list reaches the job by path, never by value: a
+                                 single env var is capped at MAX_ARG_STRLEN (131072 bytes), which a
+                                 workdir of more than ~7300 files exceeds, and execve then fails
+                                 with E2BIG before the entrypoint runs. */>>
+                          <<- if .ExpectedItemsFileRelativePath >>
+                          - name: PL_JOB_EXPECTED_ITEMS_FILE
+                            value: << .WorkdirAbsPath >>/<< .ExpectedItemsFileRelativePath >>
+                          <<- end >>
+                          <<- /* The marker is independent of the item list: the runner reads its
+                                 absence as an OOM kill, so a job with an empty workdir must still
+                                 get one or every failure of it is misread as an OOM. */>>
+                          <<- if .CompletionMarkerRelativePath >>
+                          - name: PL_JOB_COMPLETION_MARKER_PATH
+                            value: << .WorkdirAbsPath >>/<< .CompletionMarkerRelativePath >>
+                          <<- end >>
+                          {{- if .Values.kueue.pools.gpu.enabled }}
+                          <<- if and .Resources .Resources.HasGPU >>
+                          - name: NVIDIA_VISIBLE_DEVICES
+                            value: "all"
+                          - name: NVIDIA_DRIVER_CAPABILITIES
+                            value: "compute,utility"
+                          # These are marker vars consumed by job_script.sh,
+                          # which prepends them to PATH/LD_LIBRARY_PATH at
+                          # container start — preserving image-provided
+                          # entries that a static k8s env value would wipe.
+                          - name: PL_GPU_BIN_PATH
+                            value: "/usr/local/nvidia/bin"
+                          - name: PL_GPU_LIB_PATH
+                            value: "/usr/local/nvidia/lib64:/usr/local/nvidia/lib"
+                          - name: PLATFORMA_GPU_MEMORY
+                            value: "<< .Resources.GPUMemory >>"
+                          <<- end >>
+                          {{- end }}
+                          <<- range .Env >>
+                          - name: << .Name >>
+                            <<- if .SecretKey >>
+                            valueFrom:
+                              secretKeyRef:
+                                name: {{ .Values.jobs.secretName }}
+                                key: << .SecretKey >>
+                            <<- else >>
+                            value: << .Value | quote >>
+                            <<- end >>
+                          <<- end >>
+                        securityContext:
+                          runAsUser: 1010
+                          runAsGroup: 1010
+                          allowPrivilegeEscalation: false
+                          capabilities:
+                            drop: ["ALL"]
+                        <<- if .Resources >>
+                        resources:
+                          requests:
+                            <<- if .Resources.CPU >>
+                            cpu: "<< .Resources.CPU >>"
+                            <<- end >>
+                            <<- if .Resources.Memory >>
+                            memory: "<< .Resources.Memory >>"
+                            <<- end >>
+                            {{- if .Values.kueue.pools.gpu.enabled }}
+                            <<- if .Resources.HasGPU >>
+                            nvidia.com/gpu: "1"
+                            <<- end >>
+                            {{- end }}
+                          limits:
+                            <<- if .Resources.CPU >>
+                            cpu: "<< .Resources.CPU >>"
+                            <<- end >>
+                            <<- if .Resources.Memory >>
+                            memory: "<< .Resources.Memory >>"
+                            <<- end >>
+                            {{- if .Values.kueue.pools.gpu.enabled }}
+                            <<- if .Resources.HasGPU >>
+                            nvidia.com/gpu: "1"
+                            <<- end >>
+                            {{- end }}
+                        <<- end >>
+                        volumeMounts:
+                          - name: workspace
+                            mountPath: << .WorkdirAbsPath >>
+                            subPath: {{ include "platforma.path.workStorageName" . }}/<< .WorkdirRelPath >>
+                          <<- /* job-wrapper, the container command, comes from the directory the
+                                 backend staged it in on the work storage: a second, read-only mount
+                                 of the workspace volume rather than a copy in each working directory.
+                                 The container runs as the user the backend writes with, so a writable
+                                 copy could be altered by the job that runs it, and the copy itself
+                                 cost a write per job. The backend stages the directory before it
+                                 creates any job: kubelet creates a missing subPath source as an empty
+                                 directory, and the exec would then fail. */>>
+                          <<- if .JobWrapperDirRelPath >>
+                          - name: workspace
+                            mountPath: /opt/platforma/job-wrapper
+                            subPath: {{ include "platforma.path.workStorageName" . }}/<< .JobWrapperDirRelPath >>
+                            readOnly: true
+                          <<- end >>
+                          - name: job-script
+                            mountPath: {{ include "platforma.path.scripts" . }}/job_script.sh
+                            subPath: job_script.sh
+                            readOnly: true
+                          <<- /* /tmp stays a plain local filesystem on every shape, even when not
+                                 pointed by TMP or TMPDIR. Standard place for things that need features
+                                 that might be not supported by all filesystems, like named pipes (FIFO). */>>
+                          - name: temp-volume
+                            mountPath: /tmp
+{{- if (include "platforma.job.scratchStorageClass" .) }}
+                          <<- /* The scratch device is mounted AT the command's temporary directory,
+                                 so one path serves every deployment: backed by this volume where
+                                 the cluster has scratch storage, by the working directory's own
+                                 filesystem where it has none. A volume inside the workdir volume -
+                                 kubelet creates the subPath target if a workdir predates it. */>>
+                          <<- if and .Resources .Resources.HasScratch >>
+                          - name: scratch-volume
+                            mountPath: << .ScratchPath | quote >>
+                          <<- end >>
 {{- end }}
-                    # HOME lives on its own volume: dotfiles and tool caches must not compete
-                    # for the space a command's temporary data needs, and temporary data must
-                    # not end up inside a home directory.
-                    - name: home-volume
-                      emptyDir: {}
+                          - name: home-volume
+                            mountPath: << .HomePath >>
+
+                    volumes:
+                      - name: workspace
+                        persistentVolumeClaim:
+                          claimName: {{ include "platforma.workspacePvcName" . }}
+                      - name: job-script
+                        configMap:
+                          name: {{ include "platforma.fullname" . }}-job-script
+                          defaultMode: 0755
+                      - name: temp-volume
+                        emptyDir: {}
+{{- if (include "platforma.job.scratchStorageClass" .) }}
+                      <<- if and .Resources .Resources.HasScratch >>
+                      - name: scratch-volume
+                        {{- include "platforma.job.scratchVolumeSource" . | nindent 24 }}
+                      <<- end >>
+{{- end }}
+                      # HOME lives on its own volume: dotfiles and tool caches must not compete
+                      # for the space a command's temporary data needs, and temporary data must
+                      # not end up inside a home directory.
+                      - name: home-volume
+                        emptyDir: {}
+    produces:
+      # VALIDATION ONLY. The backend checks at startup
+      # that these objects carry the identity labels of the watch config and
+      # define the names it requires. It does not start when they disagree.
+      - source: appwrapper
+        object: "manifest"
+        labels: "manifest.metadata.labels"
+{{- if include "platforma.jobWatch.podSourceEnabled" . }}
+      - source: pod
+        object: "manifest.spec.components[0].template.spec.template"
+        labels: "manifest.spec.components[0].template.spec.template.metadata.labels"
+        names: |
+          let pod = manifest.spec.components[0].template.spec.template.spec;
+          map(concat(pod.containers ?? [], pod.initContainers ?? []), .name)
+{{- end }}

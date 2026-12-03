@@ -4,7 +4,8 @@
 # Reproduces the CodeBuild HelmDeployer steps from cloudformation-eks-1-35.yaml
 # declaratively:
 #   1. ProvisioningRequest CRD  (kubectl_manifest from the autoscaler release)
-#   2. Kueue + AppWrapper        (Helm OCI + verified multi-doc install.yaml)
+#   2. Kueue + AppWrapper        (Helm OCI + verified multi-doc install.yaml of
+#                                 the MiLaboratories build)
 #   3. Cluster Autoscaler        (Helm + ProvisioningRequest RBAC)
 #   4. External DNS              (Helm, ingress-gated)
 #   5. ALB Controller            (Helm, ingress-gated, after External DNS)
@@ -16,7 +17,7 @@ locals {
   kubernetes_version = "1.35"
 
   kueue_version              = "0.16.1"
-  appwrapper_version         = "v1.2.0"
+  appwrapper_version         = "v1.2.3-milab.1"
   cluster_autoscaler_version = "9.56.0"
   external_dns_version       = "1.20.0"
   alb_controller_version     = "3.0.0"
@@ -24,10 +25,12 @@ locals {
   # SHA-256 of the AppWrapper install.yaml for appwrapper_version. A re-tagged
   # release or a tampered download changes this and fails the apply before any
   # manifest reaches the cluster. Recompute on version bump: curl -fsSL <url> | sha256sum
-  appwrapper_install_sha256 = "aabb84a8719248c1dfaa6516f194dce559043237657cc697823f61ebeeaf9024"
+  appwrapper_install_sha256 = "a20ffbf9e87de6ec54d807ed2855c4790ab09a820e647758771070995d4ba09f"
 
   provisioning_request_crd_url = "https://raw.githubusercontent.com/kubernetes/autoscaler/cluster-autoscaler-${local.kubernetes_version}.0/cluster-autoscaler/apis/config/crd/autoscaling.x-k8s.io_provisioningrequests.yaml"
-  appwrapper_install_url       = "https://github.com/project-codeflare/appwrapper/releases/download/${local.appwrapper_version}/install.yaml"
+  # The release of our fork (github.com/milaboratory/appwrapper, branch milab):
+  # upstream v1.2.3 plus the fixes listed in its MILAB.md.
+  appwrapper_install_url = "https://github.com/milaboratory/appwrapper/releases/download/${local.appwrapper_version}/install.yaml"
 
   cluster_vpc_id = data.aws_eks_cluster.this.vpc_config[0].vpc_id
 }
@@ -108,10 +111,10 @@ resource "helm_release" "kueue" {
 }
 
 # -----------------------------------------------------------------------------
-# 2b. AppWrapper — applied from the upstream multi-doc install.yaml after a
-#     SHA-256 integrity gate. The validating/mutating webhook configurations are
-#     filtered out (CF deletes them post-install): Platforma drives AppWrapper
-#     through Kueue and the admission webhooks are unwanted.
+# 2b. AppWrapper — applied from the multi-doc install.yaml of the MiLaboratories
+#     release after a SHA-256 integrity gate. The validating/mutating webhook
+#     configurations are filtered out (CF deletes them post-install): Platforma
+#     drives AppWrapper through Kueue and the admission webhooks are unwanted.
 # -----------------------------------------------------------------------------
 data "http" "appwrapper_install" {
   url = local.appwrapper_install_url
@@ -123,7 +126,7 @@ resource "terraform_data" "appwrapper_verified" {
   lifecycle {
     precondition {
       condition     = sha256(data.http.appwrapper_install.response_body) == local.appwrapper_install_sha256
-      error_message = "AppWrapper install.yaml SHA-256 mismatch for ${local.appwrapper_version}. Upstream may have re-published the release (verify and update appwrapper_install_sha256 in controllers.tf) or the download was tampered with."
+      error_message = "AppWrapper install.yaml SHA-256 mismatch for ${local.appwrapper_version}. The release may have been re-published (verify and update appwrapper_install_sha256 in controllers.tf) or the download was tampered with."
     }
 
     # A replace() that matches nothing fails silently, which would leave the
@@ -143,19 +146,56 @@ resource "terraform_data" "appwrapper_verified" {
       condition     = length(split(local.appwrapper_upstream_resources, data.http.appwrapper_install.response_body)) == 2
       error_message = "The AppWrapper controller resources block was not found exactly once in the upstream install.yaml, so the memory override would not apply. Upstream likely changed the manager container's requests or limits at ${local.appwrapper_version} — compare against local.appwrapper_upstream_resources and update it."
     }
+
+    # Same reasoning for the operator config and the pod annotation anchors.
+    precondition {
+      condition     = length(split(local.appwrapper_config_anchor, data.http.appwrapper_install.response_body)) == 2
+      error_message = "'${local.appwrapper_config_anchor}' was not found exactly once in the AppWrapper install.yaml, so the operator config (maxConcurrentReconciles, admissionGracePeriod) would not apply. The ConfigMap appwrapper-operator-config changed at ${local.appwrapper_version} — update local.appwrapper_config_anchor."
+    }
+    precondition {
+      condition     = length(split(local.appwrapper_annotation_anchor, data.http.appwrapper_install.response_body)) == 2
+      error_message = "'${local.appwrapper_annotation_anchor}' was not found exactly once in the AppWrapper install.yaml, so a config change would not restart the controller. The Deployment changed at ${local.appwrapper_version} — update local.appwrapper_annotation_anchor."
+    }
   }
 }
 
-# Substitute the controller image for our patched build (see var.appwrapper_image)
-# and raise the controller's memory (see var.appwrapper_controller_memory_limit).
-# The SHA-256 assertion above runs against the ORIGINAL response body, so upstream
-# integrity is verified before anything is rewritten — we only substitute once the
-# manifest is known-good. Everything else in the install (CRDs, RBAC, namespace)
-# is applied exactly as upstream ships it.
+# Substitute the controller image (see var.appwrapper_image), raise the
+# controller's memory (see var.appwrapper_controller_memory_limit), and add our
+# operator config. The SHA-256 assertion above runs against the ORIGINAL response
+# body, so the release is verified before anything is rewritten — we only
+# substitute once the manifest is known-good. Everything else in the install
+# (CRDs, RBAC, namespace) is applied exactly as the release ships it.
 locals {
-  appwrapper_upstream_image = "quay.io/ibm/appwrapper:${local.appwrapper_version}"
+  # The image reference in the release install.yaml (by tag only).
+  appwrapper_upstream_image = "quay.io/milaboratories/pl-containers:appwrapper-${local.appwrapper_version}"
 
-  # The manager container's resources exactly as upstream v1.2.0 ships them.
+  # Operator config added to the ConfigMap appwrapper-operator-config, after the
+  # last line of its controllerManager section. The controller reads durations
+  # as integers in nanoseconds (Go time.Duration in JSON).
+  # - maxConcurrentReconciles: one reconcile worker (upstream default) falls
+  #   behind in a burst of job submissions and creates Jobs late.
+  # - admissionGracePeriod 5m (default 1m): time for the pods of a job to appear
+  #   and start. It must not be longer than warmupGracePeriod (default 5m), or
+  #   the controller refuses to start.
+  appwrapper_config_anchor = "      leaderElection: true"
+  appwrapper_config = join("\n", [
+    local.appwrapper_config_anchor,
+    "    appwrapper:",
+    "      maxConcurrentReconciles: 8",
+    "      faultTolerance:",
+    "        admissionGracePeriod: 300000000000",
+  ])
+
+  # The controller reads its config only at start. A hash of the config on the
+  # pod template restarts the controller when the config changes.
+  appwrapper_annotation_anchor = "        kubectl.kubernetes.io/default-container: manager"
+  appwrapper_annotation = join("\n", [
+    local.appwrapper_annotation_anchor,
+    "        milaboratories.com/operator-config-sha256: ${sha256(local.appwrapper_config)}",
+  ])
+
+  # The manager container's resources exactly as the release ships them (the
+  # same as upstream).
   # Written out line by line rather than as a heredoc because the leading
   # whitespace is load-bearing — it has to match the manifest byte for byte.
   appwrapper_upstream_resources = join("\n", [
@@ -184,10 +224,16 @@ locals {
     : replace(data.http.appwrapper_install.response_body, local.appwrapper_upstream_image, var.appwrapper_image)
   )
 
-  appwrapper_manifest_body = replace(
+  appwrapper_manifest_with_resources = replace(
     local.appwrapper_manifest_with_image,
     local.appwrapper_upstream_resources,
     local.appwrapper_patched_resources,
+  )
+
+  appwrapper_manifest_body = replace(
+    replace(local.appwrapper_manifest_with_resources, local.appwrapper_config_anchor, local.appwrapper_config),
+    local.appwrapper_annotation_anchor,
+    local.appwrapper_annotation,
   )
 }
 
@@ -195,10 +241,16 @@ data "kubectl_file_documents" "appwrapper" {
   content = local.appwrapper_manifest_body
 }
 
+# The Deployment is applied after everything else, so a new controller pod
+# starts with the new ConfigMap. Terraform applies the for_each instances in
+# parallel: in one resource, an upgrade could restart the controller before
+# its config is updated.
 locals {
+  appwrapper_deployment_key = "/apis/apps/v1/namespaces/appwrapper-system/deployments/appwrapper-controller-manager"
+
   appwrapper_manifests = {
     for k, v in data.kubectl_file_documents.appwrapper.manifests : k => v
-    if !contains(["ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"], try(yamldecode(v).kind, ""))
+    if k != local.appwrapper_deployment_key && !contains(["ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"], try(yamldecode(v).kind, ""))
   }
 }
 
@@ -211,6 +263,23 @@ resource "kubectl_manifest" "appwrapper" {
   depends_on = [
     terraform_data.appwrapper_verified,
     helm_release.kueue,
+  ]
+}
+
+# Existing workspaces have the Deployment in the for_each above. Move it, so
+# terraform updates it in place and does not delete and create the controller.
+moved {
+  from = kubectl_manifest.appwrapper["/apis/apps/v1/namespaces/appwrapper-system/deployments/appwrapper-controller-manager"]
+  to   = kubectl_manifest.appwrapper_deployment
+}
+
+resource "kubectl_manifest" "appwrapper_deployment" {
+  yaml_body         = data.kubectl_file_documents.appwrapper.manifests[local.appwrapper_deployment_key]
+  server_side_apply = true
+
+  depends_on = [
+    terraform_data.appwrapper_verified,
+    kubectl_manifest.appwrapper,
   ]
 }
 

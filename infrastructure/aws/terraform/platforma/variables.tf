@@ -131,33 +131,32 @@ variable "s3_bucket_name" {
 variable "appwrapper_image" {
   type        = string
   description = <<-EOT
-    Container image for the AppWrapper controller, substituted into the upstream
-    install.yaml. Defaults to our patched build of v1.2.0.
+    Container image for the AppWrapper controller, substituted into the release
+    install.yaml. Defaults to the MiLaboratories build v1.2.3-milab.1
+    (github.com/milaboratory/appwrapper): upstream v1.2.3 plus these fixes
+    (MILAB.md in that repository):
 
-    Upstream v1.2.0 fails a workload permanently when the controller reads back a
-    Job it has just created through an informer cache that has not caught up:
+    - Before the controller fails a workload with "MissingComponent: Only found
+      0 deployed components", it reads the components again from the API server.
+      Its cache can be older than a Job that it has just created. Upstream fails
+      the workload at once, which reaches users as a container exiting -1.
+    - maxConcurrentReconciles: more than one reconcile worker.
+    - A status patch carries the resourceVersion of the AppWrapper, so a
+      reconcile that read an old AppWrapper cannot write over a newer status.
+    - The admission and warmup grace periods start when the controller creates
+      the components, not before. A busy controller no longer uses up the grace
+      period and fails healthy jobs with InsufficientPodsReady.
 
-      MissingComponent: Only found 0 deployed components, but was expecting 1
+    Pinned by digest as well as tag: the SHA-256 check in controllers.tf covers the
+    install.yaml, not the registry, so a republished tag would otherwise swap the
+    controller out from under a restarted pod with no configuration change. The
+    digest is the multi-arch image index, so platform selection still works.
+    containers.pl-open.science is the proxy of quay.io.
 
-    The audit log shows jobs.create returning success ~100ms earlier, and in one
-    case a second create returning ALREADY EXISTS 245ms later, so the controller
-    cannot see its own write. Unlike the neighbouring FoundFailedPods branch,
-    which waits out a FailureGracePeriod, this path takes no grace period and no
-    retry, so a sub-second cache lag destroys a user job. It reaches users as a
-    container exiting -1. The failure does not depend on the environment, and it
-    is not fixed in v1.2.2 (that release is
-    dependency bumps and a CI matrix update; the code path is unchanged).
-
-    Pinned by digest as well as tag: the SHA-256 check in controllers.tf covers
-    the upstream YAML, not our registry, so a republished tag would otherwise
-    swap the controller out from under a restarted pod with no configuration
-    change. The digest is the multi-arch image index, so platform selection
-    still works.
-
-    Set to "" to use the upstream image from install.yaml unmodified. Once
-    upstream ships a fix, drop this override and bump appwrapper_version instead.
+    Set to "" to use the image of the release install.yaml unmodified
+    (quay.io/milaboratories/pl-containers, by tag).
   EOT
-  default     = "public.ecr.aws/miresearch/pl-containers:appwrapper-v1.2.0-milab-6881@sha256:77fda74e30c6fd1bf8fb6c5c419ab9b92c82d9b8d32d9ca46fefb78338ede9a5"
+  default     = "containers.pl-open.science/milaboratories/pl-containers:appwrapper-v1.2.3-milab.1@sha256:17bd6b488f3455a926ae5925ffffebfb740e68785a08f3370ea4ea392152dd35"
 }
 
 variable "appwrapper_controller_memory_limit" {

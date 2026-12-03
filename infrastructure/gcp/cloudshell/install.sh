@@ -107,6 +107,9 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || { red "Required command '$1' not found in PATH."; exit 1; }
 }
 
+# shellcheck source-path=SCRIPTDIR source=im-state.sh
+source "${SCRIPT_DIR}/im-state.sh"
+
 # prompt_var <var-name> <prompt> [default]
 # If the var is already set in the environment, keeps it. Otherwise prompts
 # (with optional default). Stops if user enters empty for a no-default field.
@@ -239,6 +242,8 @@ preflight() {
     exit 1
   fi
   info "Billing:        enabled"
+
+  check_im_permissions
 
   # Application Default Credentials must have a quota project bound for the
   # cloudquotas.googleapis.com API our TF module uses.
@@ -1429,6 +1434,100 @@ detect_quota_decrease_collisions() {
 }
 
 # -----------------------------------------------------------------------------
+# Data kept by an earlier teardown
+# -----------------------------------------------------------------------------
+# teardown.sh keeps the customer data by default: the primary bucket, the
+# Filestore workspace with the VPC network it is attached to, and the database
+# disk. The kept resources are not in any IM deployment. A new install with the
+# same names cannot create them again: the infra apply fails half-way with
+# "already exists", and two buckets with the same cluster label make the
+# install stop later. This check finds them before anything is created.
+#
+# Only for a new install: when the infra deployment exists, these resources
+# belong to it and the run is an update.
+#
+# The install does not attach the kept data to the new deployment.
+detect_kept_data() {
+  local infra_deployment="${DEPLOYMENT_NAME}-infra"
+  local describe_err
+  if describe_err="$(gcloud infra-manager deployments describe "${infra_deployment}" \
+       --location="${IM_LOCATION}" --project="${PROJECT_ID}" \
+       --format='value(state)' 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  if ! grep -qE "(NOT_FOUND|was not found|does not exist)" <<<"${describe_err}"; then
+    warn "Cannot read IM deployment ${infra_deployment}; skipping the check for kept data."
+    return 0
+  fi
+
+  bold "Checking for data kept by an earlier teardown"
+  local cluster_name="${DEPLOYMENT_NAME}-cluster"
+  local vpc_name="${RESOURCE_NAME_PREFIX:-platforma}-vpc"
+  local zone="${REGION}-${ZONE_SUFFIX}"
+  local found=()
+
+  local buckets
+  buckets="$(gcloud storage buckets list --project="${PROJECT_ID}" \
+    --filter="labels.cluster=${cluster_name}" --format='value(name)' 2>/dev/null || true)"
+  local b
+  for b in ${buckets}; do found+=("bucket gs://${b}"); done
+
+  if gcloud filestore instances describe "${cluster_name}-workspace" \
+       --location="${zone}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    found+=("Filestore instance ${cluster_name}-workspace (${zone})")
+  fi
+  local vpc_found=false
+  if gcloud compute networks describe "${vpc_name}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    found+=("VPC network ${vpc_name}")
+    vpc_found=true
+  fi
+
+  # A kept database disk does not block the install (a new install creates a
+  # new disk), but it is kept data of the same name, so show it.
+  # teardown.sh labels the kept disk (platforma-installation=<cluster>,
+  # platforma-component=database): GKE removes its own labels with the cluster.
+  local disks
+  disks="$(gcloud compute disks list --project="${PROJECT_ID}" \
+    --filter="labels.platforma-installation=${cluster_name} AND labels.platforma-component=database" \
+    --format=json 2>/dev/null \
+    | jq -r '.[]? | "database disk \(.name) (zone \(.zone | split("/") | last))"' 2>/dev/null || true)"
+
+  if (( ${#found[@]} == 0 )); then
+    if [[ -n "${disks}" ]]; then
+      warn "A database disk of an earlier '${cluster_name}' is kept. The install creates a new one:"
+      printf '%s\n' "${disks}" | sed 's/^/      /'
+    else
+      info "None found."
+    fi
+    echo
+    return 0
+  fi
+
+  red "These resources exist, but no IM deployment '${infra_deployment}' does:"
+  local f
+  for f in "${found[@]}"; do red "    ${f}"; done
+  [[ -n "${disks}" ]] && printf '%s\n' "${disks}" | sed 's/^/    /' >&2
+  red "  They are most likely customer data that teardown.sh kept. The install"
+  red "  cannot create resources with the same names, and it does not reuse them."
+  red "  Do one of these, then run install.sh again:"
+  red "    - Install with other names: set DEPLOYMENT_NAME to a new value."
+  if [[ "${vpc_found}" == "true" ]]; then
+    red "      The VPC network name does not depend on DEPLOYMENT_NAME: also set"
+    red "      RESOURCE_NAME_PREFIX to a new value (the network is then <prefix>-vpc)."
+  fi
+  red "    - Delete the kept data if you do not need it (this cannot be undone):"
+  red "        DELETE_ALL_DATA=true DEPLOYMENT_NAME=<the name used for that install> bash $(dirname "$0")/teardown.sh"
+  red "      (for the resources listed above it is most likely ${DEPLOYMENT_NAME})."
+  if [[ "${vpc_found}" == "true" ]]; then
+    red "      Or delete the VPC network by hand, after its Filestore instance:"
+    red "        gcloud services vpc-peerings delete --network=${vpc_name} --service=servicenetworking.googleapis.com --project=${PROJECT_ID}"
+    red "        gcloud compute addresses delete ${vpc_name}-psa --global --project=${PROJECT_ID}"
+    red "        gcloud compute networks delete ${vpc_name} --project=${PROJECT_ID}"
+  fi
+  exit 1
+}
+
+# -----------------------------------------------------------------------------
 # Service account for Infrastructure Manager
 # -----------------------------------------------------------------------------
 
@@ -1484,6 +1583,7 @@ prestage_master_secret() {
     info "Creating Secret Manager secret ${secret_name}…"
     gcloud secrets create "${secret_name}" \
       --replication-policy=automatic \
+      --labels="platforma-installation=${DEPLOYMENT_NAME}-cluster" \
       --project="${PROJECT_ID}" --quiet >/dev/null
   fi
 
@@ -1516,6 +1616,362 @@ prestage_master_secret() {
   info "Master secret staged in ${secret_name}."
   echo
 }
+
+# -----------------------------------------------------------------------------
+# Infrastructure Manager permissions (preflight)
+# -----------------------------------------------------------------------------
+# install.sh applies the IM deployments and, on an installation made by an
+# older version, edits the -platforma Terraform state (lock, export, import,
+# unlock). An operator must be able to change an installation right after
+# creating it, so every run checks all these permissions first, before any
+# change. They are all in roles/config.admin.
+IM_PERMISSIONS=(
+  config.deployments.create
+  config.deployments.update
+  config.deployments.get
+  config.deployments.list
+  config.deployments.delete
+  config.deployments.lock
+  config.deployments.getLock
+  config.deployments.getState
+  config.deployments.updateState
+  config.deployments.unlock
+)
+check_im_permissions() {
+  local body response granted missing=() perm
+  body="$(printf '%s\n' "${IM_PERMISSIONS[@]}" | jq -R . | jq -s '{permissions: .}')"
+  if ! response="$(http_retry "Resource Manager testIamPermissions" -X POST \
+        -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+        -H "Content-Type: application/json" \
+        -d "${body}" \
+        "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}:testIamPermissions")"; then
+    red "Cannot check the Infrastructure Manager permissions on ${PROJECT_ID}. Nothing was changed."
+    exit 1
+  fi
+  granted="$(jq -r '.permissions[]?' <<<"${response}")"
+  for perm in "${IM_PERMISSIONS[@]}"; do
+    grep -qxF "${perm}" <<<"${granted}" || missing+=("${perm}")
+  done
+  if (( ${#missing[@]} > 0 )); then
+    red "install.sh needs these Infrastructure Manager permissions on ${PROJECT_ID}:"
+    for perm in "${missing[@]}"; do red "    ${perm}   (missing)"; done
+    red "  They are in roles/config.admin (Infra Manager Admin). Nothing was changed."
+    red "  → Grant the role and re-run:"
+    red "      gcloud projects add-iam-policy-binding ${PROJECT_ID} \\"
+    red "        --member=user:<you> --role=roles/config.admin --condition=None"
+    exit 1
+  fi
+  info "Infra Manager:  all needed permissions (roles/config.admin)"
+}
+
+# -----------------------------------------------------------------------------
+# Secrets: Secret Manager and Kubernetes, outside Terraform
+# -----------------------------------------------------------------------------
+# No secret value goes to Terraform: not to the tfvars of the IM source bundle
+# (kept with every revision) and not to the Terraform state. install.sh keeps
+# each value in Secret Manager (<cluster>-<name>) and, after the infra
+# deployment, writes the Kubernetes Secrets with kubectl. Terraform gets only
+# the Secret names and flags that say which optional Secrets exist.
+#
+#   Secret Manager (<cluster>-…)     Kubernetes Secret (namespace platforma)
+#   platforma-master-secret          platforma-master-secret      master-secret
+#   admin-password                   platforma-admin-htpasswd     htpasswd
+#   license-key                      platforma-license            MI_LICENSE
+#   htpasswd                         platforma-htpasswd-provided  htpasswd
+#   ldap-search-password             platforma-ldap-search-password password
+#   google-client-secret             platforma-sso-client-secret  client-secret
+#   datasource-<lib>-access-key/-secret-key
+#                                    platforma-datasource-<lib>   access-key, secret-key
+# The demo library keys are public; they go only to the Kubernetes Secret.
+# Each secret has the label platforma-installation=<cluster>. teardown.sh
+# keeps them by default and lists them; DELETE_ALL_DATA=true deletes them,
+# the master secret too.
+
+PLATFORMA_NAMESPACE="platforma"
+PLATFORMA_ADMIN_USERNAME="platforma"
+DEMO_LIBRARY_NAME="milabs-demo-data"
+DEMO_LIBRARY_ACCESS_KEY="AKIAXOL6R5EBCOHXV7PC"  # gitleaks:allow (public demo key)
+DEMO_LIBRARY_SECRET_KEY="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"  # gitleaks:allow (public demo key)
+
+# sm_name <suffix>: Secret Manager name of one installer secret. Characters
+# that Secret Manager does not allow in a name become '-'.
+sm_name() {
+  local suffix="${1//[^A-Za-z0-9_-]/-}"
+  printf '%s-cluster-%s' "${DEPLOYMENT_NAME}" "${suffix}"
+}
+
+# sm_get <name>: prints the latest value; prints nothing when the secret or
+# its version is confirmed missing (NOT_FOUND). Any other read error stops
+# the script, so that a failed read never replaces a working credential.
+# In a command substitution the exit status stops the caller (set -e), so
+# assign it on its own line: v="$(sm_get x)".
+sm_get() {
+  local err
+  err="$(mktemp)"
+  if gcloud secrets versions access latest --secret="$1" \
+       --project="${PROJECT_ID}" 2>"${err}"; then
+    rm -f "${err}"
+    return 0
+  fi
+  if grep -qE "NOT_FOUND|not found" "${err}"; then
+    rm -f "${err}"
+    return 0
+  fi
+  red "Cannot read the Secret Manager secret $1:"
+  sed 's/^/  /' "${err}" >&2
+  rm -f "${err}"
+  red "  → Stopping before any credential is changed. Re-run: bash $0"
+  exit 1
+}
+
+# sm_require <name> <file>: writes the latest value to <file>; stops when the
+# secret is missing or empty (it was staged before, so that is an error).
+sm_require() {
+  local value
+  value="$(sm_get "$1")"
+  if [[ -z "${value}" ]]; then
+    red "The Secret Manager secret $1 is missing or empty."
+    red "  → Stopping before the Kubernetes Secrets are written. Re-run: bash $0"
+    exit 1
+  fi
+  printf '%s' "${value}" > "$2"
+}
+
+# sm_put <name> <value>: creates the secret when it is missing and adds a
+# version when the value differs from the latest one. The value goes through
+# stdin, not the command line.
+sm_put() {
+  local name="$1" value="$2"
+  if ! gcloud secrets describe "${name}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    gcloud secrets create "${name}" --replication-policy=automatic \
+      --labels="platforma-installation=${DEPLOYMENT_NAME}-cluster" \
+      --project="${PROJECT_ID}" --quiet >/dev/null
+  fi
+  local current
+  current="$(sm_get "${name}")"
+  if [[ "${current}" != "${value}" ]]; then
+    printf '%s' "${value}" | gcloud secrets versions add "${name}" \
+      --data-file=- --project="${PROJECT_ID}" --quiet >/dev/null
+    info "Stored ${name} in Secret Manager."
+  else
+    info "${name} in Secret Manager is up to date."
+  fi
+}
+
+# secret_libraries <doc>: one line "<name>\t<access_key>\t<secret_key>" for
+# each S3 data library of the full tfvars document that has keys.
+secret_libraries() {
+  jq -r '.data_libraries // [] | .[]
+         | select(.type == "s3" and (.access_key // "") != "")
+         | [.name, .access_key, (.secret_key // "")] | @tsv' "$1"
+}
+
+# stage_install_secrets: puts every secret value into Secret Manager. Runs
+# before the deployments. The admin password is generated once and reused,
+# also from an install of an older version (same secret name).
+stage_install_secrets() {
+  bold "Storing the secrets in Secret Manager"
+  local full; full="$(mktemp)"
+  build_tfvars_json_full "${full}"
+
+  local admin_name admin_password
+  admin_name="$(sm_name admin-password)"
+  admin_password="$(sm_get "${admin_name}")"
+  if [[ -z "${admin_password}" ]]; then
+    admin_password="$(openssl rand -base64 30 | tr -d '/+=\n' | cut -c1-24)"
+    info "Generated the admin password."
+  fi
+  sm_put "${admin_name}" "${admin_password}"
+
+  [[ -n "${LICENSE_KEY:-}" ]] && sm_put "$(sm_name license-key)" "${LICENSE_KEY}"
+  if [[ "${ENABLE_LOCAL_USERS:-false}" == "true" && -n "${HTPASSWD_CONTENT:-}" ]]; then
+    sm_put "$(sm_name htpasswd)" "${HTPASSWD_CONTENT}"
+  fi
+  if [[ -n "${LDAP_SERVER:-}" && -n "${LDAP_SEARCH_PASSWORD:-}" ]]; then
+    sm_put "$(sm_name ldap-search-password)" "${LDAP_SEARCH_PASSWORD}"
+  fi
+  if [[ "${SSO_PROVIDER:-none}" == "google" && -n "${GOOGLE_CLIENT_SECRET:-}" ]]; then
+    sm_put "$(sm_name google-client-secret)" "${GOOGLE_CLIENT_SECRET}"
+  fi
+  local lib_name lib_key lib_secret
+  while IFS=$'\t' read -r lib_name lib_key lib_secret; do
+    [[ -z "${lib_name}" ]] && continue
+    sm_put "$(sm_name "datasource-${lib_name}-access-key")" "${lib_key}"
+    sm_put "$(sm_name "datasource-${lib_name}-secret-key")" "${lib_secret}"
+  done < <(secret_libraries "${full}")
+  rm -f "${full}"
+  echo
+}
+
+# k8s_secret <name> <key>=<file>…: creates or updates a Kubernetes Secret from
+# files, so the values are not on a command line.
+k8s_secret() {
+  local name="$1"; shift
+  local args=() pair
+  for pair in "$@"; do args+=("--from-file=${pair}"); done
+  # The result comes from the resourceVersion before and after the apply:
+  # kubectl apply can print "configured" for a change that the server drops.
+  local before after
+  before="$(kubectl -n "${PLATFORMA_NAMESPACE}" get secret "${name}" \
+    -o jsonpath='{.metadata.resourceVersion}' 2>/dev/null || true)"
+  kubectl create secret generic "${name}" -n "${PLATFORMA_NAMESPACE}" "${args[@]}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  after="$(kubectl -n "${PLATFORMA_NAMESPACE}" get secret "${name}" \
+    -o jsonpath='{.metadata.resourceVersion}')"
+  if [[ -z "${before}" ]]; then
+    info "Kubernetes Secret ${name} created."
+  elif [[ "${before}" == "${after}" ]]; then
+    info "Kubernetes Secret ${name} unchanged."
+  else
+    info "Kubernetes Secret ${name} updated."
+  fi
+}
+
+# The Backend reads the license, the LDAP password and the data-library keys
+# as environment variables, which a pod reads only when it starts. So a
+# changed Secret must restart the pod: the pod template gets the annotation
+# platforma.bio/secrets-checksum (see terraform-platforma, secrets_checksum).
+#
+# The checksum is the sha256 of "<secret>=<version>" lines: the Secret Manager
+# version numbers of the secrets the Kubernetes Secrets come from. It has no
+# input from the values, so it cannot leak one. sm_put adds a version only
+# when a value changes, so an unchanged re-run gives the same checksum (no
+# restart) and a changed value gives a new one (rolling restart).
+SECRETS_CHECKSUM=""
+SECRETS_CHECKSUM_INPUT=""
+
+# sm_version <name>: adds "<name>=<latest version>" to SECRETS_CHECKSUM_INPUT.
+sm_version() {
+  local version err
+  err="$(mktemp)"
+  if ! version="$(gcloud secrets versions describe latest --secret="$1" \
+       --project="${PROJECT_ID}" --format='value(name)' 2>"${err}")"; then
+    red "Cannot read the version of the Secret Manager secret $1:"
+    sed 's/^/  /' "${err}" >&2
+    rm -f "${err}"
+    red "  → Stopping before the platforma deployment. Re-run: bash $0"
+    exit 1
+  fi
+  rm -f "${err}"
+  SECRETS_CHECKSUM_INPUT+="$1=${version##*/}"$'\n'
+}
+
+sha256_hex() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
+
+# create_k8s_secrets: after the infra deployment, creates the namespace and
+# the Kubernetes Secrets from Secret Manager. Re-runs rewrite them with the
+# same values.
+create_k8s_secrets() {
+  bold "Creating the namespace and the Kubernetes Secrets"
+  local cluster="${DEPLOYMENT_NAME}-cluster"
+  if ! gcloud container clusters get-credentials "${cluster}" \
+       --location="${REGION}-${ZONE_SUFFIX}" --project="${PROJECT_ID}" --quiet >/dev/null; then
+    red "Cannot get the credentials of ${cluster}. The platforma deployment needs its Secrets."
+    exit 1
+  fi
+  kubectl create namespace "${PLATFORMA_NAMESPACE}" --dry-run=client -o yaml \
+    | kubectl apply -f - >/dev/null
+
+  local dir; dir="$(mktemp -d)"
+  chmod 700 "${dir}"
+
+  # Master secret: base64 of at least 32 bytes (the backend refuses less).
+  SECRETS_CHECKSUM_INPUT=""
+  sm_require "${MASTER_SECRET_SECRET_ID}" "${dir}/master"
+  sm_version "${MASTER_SECRET_SECRET_ID}"
+  local master_bytes
+  master_bytes="$(base64 -d < "${dir}/master" 2>/dev/null | wc -c | tr -d ' ')"
+  if ! grep -qE '^[A-Za-z0-9+/]*={0,2}$' "${dir}/master" || (( master_bytes < 32 )); then
+    red "The master secret in ${MASTER_SECRET_SECRET_ID} is not base64 of 32 bytes or more."
+    red "  → Add a new version: openssl rand -base64 32 | gcloud secrets versions add ${MASTER_SECRET_SECRET_ID} --project=${PROJECT_ID} --data-file=-"
+    rm -rf "${dir}"
+    exit 1
+  fi
+  k8s_secret platforma-master-secret "master-secret=${dir}/master"
+
+  sm_require "$(sm_name license-key)" "${dir}/license"
+  sm_version "$(sm_name license-key)"
+  k8s_secret platforma-license "MI_LICENSE=${dir}/license"
+
+  # Admin login: an apr1 hash. Keep the salt of the current Secret, so that an
+  # unchanged password does not rewrite the Secret on every run.
+  local admin_password salt hash
+  sm_require "$(sm_name admin-password)" "${dir}/admin-password"
+  sm_version "$(sm_name admin-password)"
+  admin_password="$(cat "${dir}/admin-password")"
+  # shellcheck disable=SC2016 # jsonpath, not a shell expansion
+  salt="$(kubectl -n "${PLATFORMA_NAMESPACE}" get secret platforma-admin-htpasswd \
+    -o jsonpath='{.data.htpasswd}' 2>/dev/null | base64 -d 2>/dev/null \
+    | grep -oE '\$apr1\$[^$]+' | head -1 | cut -d'$' -f3 || true)"
+  if [[ -n "${salt}" ]]; then
+    hash="$(printf '%s' "${admin_password}" | openssl passwd -apr1 -salt "${salt}" -stdin)"
+  else
+    hash="$(printf '%s' "${admin_password}" | openssl passwd -apr1 -stdin)"
+  fi
+  printf '%s:%s\n' "${PLATFORMA_ADMIN_USERNAME}" "${hash}" > "${dir}/admin"
+  k8s_secret platforma-admin-htpasswd "htpasswd=${dir}/admin"
+
+  if [[ "${ENABLE_LOCAL_USERS:-false}" == "true" && -n "${HTPASSWD_CONTENT:-}" ]]; then
+    sm_require "$(sm_name htpasswd)" "${dir}/htpasswd"
+    sm_version "$(sm_name htpasswd)"
+    k8s_secret platforma-htpasswd-provided "htpasswd=${dir}/htpasswd"
+  fi
+  if [[ -n "${LDAP_SERVER:-}" && -n "${LDAP_SEARCH_PASSWORD:-}" ]]; then
+    sm_require "$(sm_name ldap-search-password)" "${dir}/ldap"
+    sm_version "$(sm_name ldap-search-password)"
+    k8s_secret platforma-ldap-search-password "password=${dir}/ldap"
+  fi
+  if [[ "${SSO_PROVIDER:-none}" == "google" && -n "${GOOGLE_CLIENT_SECRET:-}" ]]; then
+    sm_require "$(sm_name google-client-secret)" "${dir}/sso"
+    sm_version "$(sm_name google-client-secret)"
+    k8s_secret platforma-sso-client-secret "client-secret=${dir}/sso"
+  fi
+
+  local full; full="$(mktemp)"
+  build_tfvars_json_full "${full}"
+  local lib_name lib_key lib_secret
+  while IFS=$'\t' read -r lib_name lib_key lib_secret; do
+    [[ -z "${lib_name}" ]] && continue
+    sm_require "$(sm_name "datasource-${lib_name}-access-key")" "${dir}/ak"
+    sm_require "$(sm_name "datasource-${lib_name}-secret-key")" "${dir}/sk"
+    sm_version "$(sm_name "datasource-${lib_name}-access-key")"
+    sm_version "$(sm_name "datasource-${lib_name}-secret-key")"
+    k8s_secret "platforma-datasource-${lib_name}" "access-key=${dir}/ak" "secret-key=${dir}/sk"
+  done < <(secret_libraries "${full}")
+  rm -f "${full}"
+  if [[ "${ENABLE_DEMO:-true}" == "true" ]]; then
+    printf '%s' "${DEMO_LIBRARY_ACCESS_KEY}" > "${dir}/ak"
+    printf '%s' "${DEMO_LIBRARY_SECRET_KEY}" > "${dir}/sk"
+    k8s_secret "platforma-datasource-${DEMO_LIBRARY_NAME}" "access-key=${dir}/ak" "secret-key=${dir}/sk"
+  fi
+  rm -rf "${dir}"
+  SECRETS_CHECKSUM="$(printf '%s' "${SECRETS_CHECKSUM_INPUT}" | sha256_hex)"
+  info "Secrets checksum (from Secret Manager versions): ${SECRETS_CHECKSUM:0:12}…"
+  echo
+}
+
+# Entries that an install of an older version keeps in the -platforma state,
+# with secret values. The new module does not manage them; without this
+# removal, the apply would delete the namespace and the Secrets.
+LEGACY_SECRET_STATE_IDS='[
+  "managed:kubernetes_namespace.platforma",
+  "managed:kubernetes_secret.master_secret",
+  "managed:kubernetes_secret.license",
+  "managed:kubernetes_secret.htpasswd_provided",
+  "managed:kubernetes_secret.ldap_search_password",
+  "managed:kubernetes_secret.sso_client_secret",
+  "managed:kubernetes_secret.data_library",
+  "managed:random_password.admin",
+  "managed:google_secret_manager_secret.admin_password",
+  "managed:google_secret_manager_secret_version.admin_password",
+  "data:google_secret_manager_secret_version.master_secret"
+]'
 
 # -----------------------------------------------------------------------------
 # Submit / update IM deployment
@@ -1578,13 +2034,6 @@ build_tfvars_json_full() {
   # module's dns_tls.tf keys the DNS records off this value.
   if [[ -n "${DNS_ZONE_PROJECT:-}" ]]; then
     doc="$(echo "${doc}" | jq --arg v "${DNS_ZONE_PROJECT}" '. + {dns_zone_project: $v}')"
-  fi
-
-  # Master secret reference — install.sh always pre-stages the secret in Secret
-  # Manager (see prestage_master_secret) and passes only the name. Required by
-  # terraform-platforma; TF reads the latest version via the Google provider.
-  if [[ -n "${MASTER_SECRET_SECRET_ID:-}" ]]; then
-    doc="$(echo "${doc}" | jq --arg v "${MASTER_SECRET_SECRET_ID}" '. + {master_secret_secret_id: $v}')"
   fi
 
   # Auth: htpasswd-content path
@@ -1678,19 +2127,19 @@ build_tfvars_json_full() {
     doc="$(echo "${doc}" | jq --argjson v "${GCS_FORCE_DESTROY}" '. + {gcs_force_destroy: $v}')"
   fi
 
-  # Hidden override: prefix for project-scoped resources (VPC, server/jobs SAs).
+  # Hidden override: prefix for project-scoped resources (VPC, server SA).
   # Only relevant when sharing one GCP project across multiple Platforma
   # deployments — set RESOURCE_NAME_PREFIX=<deployment-id> to avoid colliding
-  # with another deployment's "platforma-vpc" / "platforma-server" / "platforma-jobs".
+  # with another deployment's "platforma-vpc" / "platforma-server".
   # Not prompted; defaults handled by the TF modules.
   if [[ -n "${RESOURCE_NAME_PREFIX:-}" ]]; then
     doc="$(echo "${doc}" | jq --arg v "${RESOURCE_NAME_PREFIX}" '. + {resource_name_prefix: $v}')"
   fi
 
-  # Hidden override: disable user listing on multitenant instances. Set
-  # SHOW_USER_LIST=false so users of one tenant cannot enumerate users of
-  # another (AuthAPI.ListUsers returns an empty list and the userListing
-  # capability is not advertised). Default true — user listing stays on.
+  # Hidden override: who sees the list of users. Unset keeps the Terraform
+  # default true: all users see the list. SHOW_USER_LIST=false shows the list
+  # only to administrators, so users of one tenant cannot see users of other
+  # tenants.
   if [[ -n "${SHOW_USER_LIST:-}" ]]; then
     doc="$(echo "${doc}" | jq --argjson v "${SHOW_USER_LIST}" '. + {show_user_list: $v}')"
   fi
@@ -1866,8 +2315,8 @@ build_tfvars_json_full() {
   fi
 
   # Helm chart override — when both env vars are set, the deployment pulls the
-  # chart from an OCI registry (typically a test GAR repo at
-  # europe-west3-docker.pkg.dev/<project-id>/platforma) instead
+  # chart from an OCI registry (for example
+  # <region>-docker.pkg.dev/<project-id>/<repo>) instead
   # of the chart bundled from the local checkout. submit_deployment() skips the
   # chart-bundling step when HELM_CHART_REPOSITORY is set.
   if [[ -n "${HELM_CHART_REPOSITORY:-}" ]]; then
@@ -1932,13 +2381,17 @@ build_tfvars_json_infra() {
     platforma_namespace, helm_release_name,
     data_libraries,
     ingress_enabled, domain_name, dns_zone_name, dns_zone_project,
-    enable_google_batch,
     enable_quota_auto_request, contact_email, skip_quota_requests,
     enable_gpu, gpu_l4_pools, gpu_rtx_pro_6000_pools,
     request_gpu_l4_quota, request_gpu_rtx_pro_6000_quota,
     kueue_max_job_cpu, kueue_max_job_memory,
     kueue_batch_queue_cpu, kueue_batch_queue_memory
-  } | with_entries(select(.value != null))' "${full}" > "${out}"
+  }
+  | with_entries(select(.value != null))
+  # No secret values in the source bundle: keys become a flag.
+  | if .data_libraries then .data_libraries |= map(
+        .has_credentials = ((.access_key // "") != "") | del(.access_key, .secret_key))
+      else . end' "${full}" > "${out}"
   rm -f "${full}"
 }
 
@@ -1955,6 +2408,8 @@ build_tfvars_json_platforma() {
   build_tfvars_json_full "${full}"
   jq --arg gcs_bucket            "${INFRA_OUT_GCS_BUCKET}" \
      --arg filestore_instance    "${INFRA_OUT_FILESTORE_INSTANCE_NAME}" \
+     --slurpfile full            "${full}" \
+     --arg secrets_checksum      "${SECRETS_CHECKSUM:-}" \
      '{
         project_id, region, zone_suffix, cluster_name,
         resource_name_prefix,
@@ -1966,24 +2421,34 @@ build_tfvars_json_platforma() {
         kueue_gpu_queue_cpu, kueue_gpu_queue_memory, kueue_gpu_queue_count,
         gpu_max_job_cpu, gpu_max_job_ram, gpu_max_job_memory,
         batch_pool_max_nodes_overrides, ui_pool_max_nodes, workspace_capacity_gb,
-        license_key, platforma_chart_version, helm_chart_repository,
+        platforma_chart_version, helm_chart_repository,
         platforma_image_override, deploy_platforma,
-        master_secret_secret_id,
-        admin_username, show_user_list, htpasswd_content,
+        admin_username, show_user_list,
         sso_provider, enable_local_users,
         sso_admin_users, ldap_admin_users, local_admin_users,
-        google_client_id, google_client_secret,
+        google_client_id,
         entra_tenant_id, entra_client_id,
         oidc_issuer, oidc_client_id,
         oidc_scopes, oidc_resource, oidc_prompt,
         oidc_user_id_claim, oidc_groups_claim,
         ldap_server, ldap_start_tls, ldap_bind_dn,
-        ldap_search_rules, ldap_search_user, ldap_search_password,
+        ldap_search_rules, ldap_search_user,
         enable_demo_data_library, data_libraries,
         additional_extra_args
       }
       | with_entries(select(.value != null))
-      | . + {gcs_bucket: $gcs_bucket, filestore_instance_name: $filestore_instance}' \
+      | . + {gcs_bucket: $gcs_bucket, filestore_instance_name: $filestore_instance}
+      | (if $secrets_checksum != "" then . + {secrets_checksum: $secrets_checksum} else . end)
+      # No secret values in the source bundle: install.sh creates the Secrets
+      # (create_k8s_secrets); the module gets flags only.
+      | . + {
+          htpasswd_provided:        (($full[0].htpasswd_content // "") != ""),
+          ldap_search_password_set: (($full[0].ldap_search_password // "") != ""),
+          google_client_secret_set: (($full[0].google_client_secret // "") != "")
+        }
+      | if .data_libraries then .data_libraries |= map(
+          .has_credentials = ((.access_key // "") != "") | del(.access_key, .secret_key))
+        else . end' \
      "${full}" > "${out}"
   rm -f "${full}"
 }
@@ -2326,10 +2791,19 @@ main() {
   verify_dns_delegation
   verify_ldap_config
   verify_sso_config
+  detect_kept_data
   detect_existing_quota_prefs
   detect_quota_decrease_collisions
   ensure_im_service_account
+
+  # Checks and the state edit run before any Secret Manager version or
+  # Kubernetes Secret is written, so a stop here changes no secret. The
+  # state edit removes what an older version left in the -platforma state;
+  # the apply would otherwise delete the namespace and the Secrets.
+  im_state_remove "${DEPLOYMENT_NAME}-platforma" "${LEGACY_SECRET_STATE_IDS}"
+
   prestage_master_secret
+  stage_install_secrets
 
   # Two-stage deployment names — both managed by IM in the same location.
   local infra_deployment="${DEPLOYMENT_NAME}-infra"
@@ -2370,6 +2844,9 @@ EOF
   submit_deployment "${infra_deployment}" "${BUNDLE_INFRA_TF_DIR}" "infra" "false"
   wait_for_completion "${infra_deployment}"
   read_infra_outputs  "${infra_deployment}"
+
+  # Secrets outside Terraform: namespace and Kubernetes Secrets by kubectl.
+  create_k8s_secrets
 
   # Stage 2 — Kueue, AppWrapper, Platforma chart, secrets, Gateway/HTTPRoute.
   # By now the cluster exists, so data.google_container_cluster.primary

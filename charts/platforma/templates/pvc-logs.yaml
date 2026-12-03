@@ -15,8 +15,14 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  {{- if .Values.app.logging.persistence.storageClass }}
-  storageClassName: {{ .Values.app.logging.persistence.storageClass | quote }}
+  {{- /* Keep the class of an existing PVC: see pvc-database.yaml. */}}
+  {{- $storageClass := .Values.app.logging.persistence.storageClass }}
+  {{- $existing := lookup "v1" "PersistentVolumeClaim" .Release.Namespace (printf "%s-logs" (include "platforma.fullname" .)) }}
+  {{- if and $existing $existing.spec (hasKey $existing.spec "storageClassName") }}
+  {{- /* An existing PVC keeps its class, also an explicit "". */}}
+  storageClassName: {{ $existing.spec.storageClassName | quote }}
+  {{- else if $storageClass }}
+  storageClassName: {{ $storageClass | quote }}
   {{- end }}
   resources:
     requests:

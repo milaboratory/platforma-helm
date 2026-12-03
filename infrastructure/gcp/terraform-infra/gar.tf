@@ -45,24 +45,3 @@ resource "google_artifact_registry_repository" "pl_containers" {
 
   depends_on = [google_project_service.enabled]
 }
-
-# Runtime SAs read from the cache. On the GKE/Kueue path kubelet pulls using the
-# node pool's default compute SA, which already has same-project Artifact Registry
-# read; these grants cover the Google Batch path, where job VMs run-as the server
-# SA and docker-login to GAR with an SA token (--google-artifact-registry in the
-# platforma module). Granting both runtime SAs keeps it correct for either runner.
-resource "google_artifact_registry_repository_iam_member" "pl_containers_server_reader" {
-  project    = var.project_id
-  location   = var.region
-  repository = google_artifact_registry_repository.pl_containers.name
-  role       = "roles/artifactregistry.reader"
-  member     = "serviceAccount:${google_service_account.server.email}"
-}
-
-resource "google_artifact_registry_repository_iam_member" "pl_containers_jobs_reader" {
-  project    = var.project_id
-  location   = var.region
-  repository = google_artifact_registry_repository.pl_containers.name
-  role       = "roles/artifactregistry.reader"
-  member     = "serviceAccount:${google_service_account.jobs.email}"
-}

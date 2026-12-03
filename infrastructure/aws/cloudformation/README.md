@@ -1,508 +1,338 @@
 # Platforma on AWS EKS
 
-A single CloudFormation stack creates all infrastructure (EKS, EFS, S3, IAM) and installs all Kubernetes components (Kueue, Cluster Autoscaler, ALB Controller, External DNS, Platforma) via CodeBuild.
+One CloudFormation stack creates the infrastructure (VPC, EKS, EFS, S3, IAM, ACM) and installs the Kubernetes components (Kueue, AppWrapper, Cluster Autoscaler, ALB Controller, External DNS, Platforma) through CodeBuild.
+
+Step-by-step onboarding and concepts: [Quick start on AWS](https://docs.platforma.bio/installation/kubernetes/quick-start-aws) and [Architecture](https://docs.platforma.bio/installation/architecture). This page is the parameter and operations reference.
 
 ## When to use this path
 
-This CloudFormation template is the **greenfield quickstart**: it creates a brand-new EKS cluster and all surrounding infrastructure, owns the lifecycle of every cluster-level component (addons, RBAC, controllers, the Platforma chart), and is designed to be re-applied end-to-end on upgrades.
+Use it for a new EKS cluster that the stack owns end to end (infra, cluster, addons, chart). The stack is re-applied end to end on upgrades.
 
-Use it when:
-- You're standing up Platforma on AWS from scratch.
-- You want one CF stack to own the full deployment (infra + cluster + addons + chart).
-
-**Do *not* re-apply this CF on top of a pre-existing EKS cluster** you already manage. The deployer is opinionated about cluster-level resources (e.g. `metrics-server` is installed as an EKS managed addon with `ResolveConflicts: OVERWRITE`; the `platforma-htpasswd` Kubernetes Secret is managed by the deployer; certain IAM roles, node groups, and addons assume sole ownership). Applying this stack on a cluster you've already configured can silently overwrite operator-managed resources.
-
-If you have a pre-existing EKS cluster (or any other Kubernetes cluster) and want to integrate Platforma into it, use the manual Helm install path documented in **[Advanced installation](advanced-installation.md)** as a reference. That path installs the chart and its dependencies without taking ownership of cluster-level infrastructure you didn't ask it to manage.
-
-### Architecture
-
-```mermaid
-graph TD
-    desktop["Platforma Desktop App"]
-    dns["Route53 + ALB + ACM TLS"]
-    s3[("S3: primary storage")]
-
-    desktop -->|"gRPC over TLS"| dns
-    desktop -.->|"data access"| s3
-
-    subgraph EKS["EKS Cluster"]
-        dns --> platforma["Platforma Server"]
-        platforma --> ui["UI pool: t3.xlarge, scale-from-zero"]
-        platforma --> batch["Batch pools: m7i.4xl–16xl + r7i.8xl–16xl, scale-from-zero"]
-        platforma --> gpu["GPU pools: g6f/g6/g6e, 6 VRAM tiers, scale-from-zero (optional)"]
-        platforma --- ebs[("EBS gp3: database")]
-    end
-
-    platforma --- s3
-    platforma --- efs[("EFS: shared workspace")]
-    batch --- efs
-    gpu --- efs
-```
-
-### What you'll do
-
-1. **Deploy the CloudFormation stack** — fill in parameters in the AWS Console, click Create. Takes ~20 minutes.
-2. **Retrieve the password** — the stack auto-generates credentials and stores them in SSM Parameter Store.
-3. **Connect the Desktop App** — open the Platforma Desktop App and connect to your domain.
-
-Everything runs in the AWS Console. The stack handles infrastructure, Helm installs, certificate validation, and DNS
-records.
+**Do not apply this stack to an EKS cluster you already manage.** The deployer takes sole ownership of cluster-level resources. For example, it installs `metrics-server` as an EKS managed addon with `ResolveConflicts: OVERWRITE`, manages the `platforma-htpasswd` Secret, and assumes it owns its IAM roles, node groups and addons. It can silently overwrite operator-managed resources. For an existing cluster, use [Advanced installation](advanced-installation.md).
 
 ## Prerequisites
 
-- **AWS account** — a new account has all required permissions. For sub-accounts, add permissions to create EKS, EFS, S3,
-  IAM roles, ACM certificates, and CodeBuild (see [permissions.md](permissions.md) for exact values).
-- **Route53 hosted zone** with a registered domain (e.g. `example.com`) — the Desktop App requires TLS, so you need a
-  domain and certificate. If you don't have one, see [How to register a domain in AWS](domain-guide.md).
-- **S3 Data Libraries** — external S3 buckets with your sample data. You need at least the bucket name. If the bucket belongs to a different AWS account, also provide `AccessKey` and `SecretKey`.
-- **Platforma license key** — request one at [platforma.bio/getlicense](https://platforma.bio/getlicense) or
-  email [licensing@milaboratories.com](mailto:licensing@milaboratories.com).
-- **Platforma Desktop App** — download from [https://platforma.bio/downloads](https://platforma.bio/downloads)
+| Item | Notes |
+|------|-------|
+| AWS account | A new account has all required permissions. For sub-accounts, see [permissions.md](permissions.md). |
+| Route53 hosted zone + registered domain | Required. The Desktop App needs TLS with a valid certificate. See [domain-guide.md](domain-guide.md). |
+| S3 data libraries | External buckets with sample data. You need at least the bucket name. A bucket in another AWS account also needs an access key and secret key. |
+| License key | [platforma.bio/getlicense](https://platforma.bio/getlicense) or [licensing@milaboratories.com](mailto:licensing@milaboratories.com) |
+| Desktop App | [platforma.bio/downloads](https://platforma.bio/downloads) |
+| vCPU quota | See [Cluster sizing](#cluster-sizing). |
 
 ### Supported regions
 
-GPU support adapts to the deploy region automatically, so it works in **any
-region that offers a supported GPU** — you no longer pick from a fixed list.
-Each node group ("pool") corresponds to a **real GPU card**, and its
-`gpu-memory-gib` label is that card's **actual per-GPU VRAM**. A region gets
-**only the pools whose card it actually offers** — no fictional tiers, no
-under-used hardware, and the pool set tells you at a glance what a region has.
-At deploy time `GpuSubnetResolver` picks each pool's exact instance type (e.g.
-`gpu-24g` → `g6` or `g5`) and the subnets in AZs that offer it.
+GPU pools adapt to the region. Each pool is one real GPU card, and its `gpu-memory-gib` label is that card's per-GPU VRAM. A region gets only the pools whose card it offers. At deploy time `GpuSubnetResolver` picks each pool's instance type (for example `gpu-24g` → `g6` or `g5`) and the subnets in AZs that offer it.
 
-Which pools a region gets (from the generated GPU instance map):
+| Pools | Regions |
+|-------|---------|
+| 3g·6g·12g·24g·48g·96g | us-east-1, us-east-2, us-west-2, eu-central-1, eu-north-1, ap-northeast-1, ap-northeast-2, ap-south-1 |
+| 3g·6g·12g·24g | ap-southeast-2, ca-central-1, eu-west-2, sa-east-1 |
+| 48g·96g *(L40S, no 24g card)* | ap-northeast-3 |
+| 24g | eu-west-1, eu-west-3 |
+| 16g *(T4 last resort)* | ap-southeast-1, us-west-1 |
 
-| Pools                          | Regions                                                                          |
-|--------------------------------|----------------------------------------------------------------------------------|
-| 3g·6g·12g·24g·48g·96g          | us-east-1, us-east-2, us-west-2, eu-central-1, eu-north-1, ap-northeast-1, ap-northeast-2, ap-south-1 |
-| 3g·6g·12g·24g                  | ap-southeast-2, ca-central-1, eu-west-2, sa-east-1                                |
-| 48g·96g *(L40S, no 24g card)*  | ap-northeast-3                                                                    |
-| 24g                            | eu-west-1, eu-west-3                                                              |
-| 16g *(T4 last-resort)*         | ap-southeast-1, us-west-1                                                         |
+- `gpu-16g` (T4) exists only where no better GPU exists.
+- Regions with no supported GPU get no pools. Set **Enable GPU** to `false` there. CPU-only workloads run in any region.
+- Opt-in regions absent from the generated map get no GPU pools until the map is regenerated.
 
-`gpu-16g` (T4) is created **only** where no better GPU exists. Regions with no
-supported GPU at all get no pools — set **Enable GPU** to `false` there (CPU-only
-workloads run in any region). Opt-in regions absent from the map get no GPU pools
-until it is regenerated for them.
+GPU node groups (all scale from zero):
 
-**GPU node groups (one per real card, all scale from zero).** The `gpu-16g` T4
-pool appears only as a last resort; the `gpu-24g` type is `g6` (L4) or `g5`
-(A10G) depending on region — both 24 GB:
-
-| Pool     | Instance     | GPU        | VRAM     | vCPU | RAM    | $/hr    | Use case                                    |
-|----------|--------------|------------|----------|------|--------|---------|---------------------------------------------|
-| gpu-3g   | g6f.xlarge   | partial L4 | 3 GB     | 4    | 16 GB  | $0.24   | Small inference, embedding lookups          |
-| gpu-6g   | g6f.2xlarge  | partial L4 | 6 GB     | 8    | 32 GB  | $0.49   | Small/medium inference, light ML            |
-| gpu-12g  | g6f.4xlarge  | partial L4 | 12 GB    | 16   | 64 GB  | $0.98   | Medium inference, smaller training jobs     |
-| gpu-16g  | g4dn.2xlarge | 1× T4      | 16 GB    | 8    | 32 GB  | $0.75   | Last-resort GPU where nothing newer exists  |
-| gpu-24g  | g6.2xlarge / g5.2xlarge | 1× L4 / A10G | 24 GB | 8 | 32 GB | $0.98 | UMAP, sequence search, standard ML          |
-| gpu-48g  | g6e.2xlarge  | 1× L40S    | 48 GB    | 8    | 64 GB  | $2.36   | Large language models, structure prediction |
-| gpu-96g  | g6e.12xlarge | 4× L40S    | 4× 48 GB | 48   | 384 GB |  $10.59 | Multi-GPU, large model complexes |
-
-**Ensure cluster routes GPU tasks properly:**
-
-Add block 'GPU Detection' and run it with default settings. First run may
-require up to 10-15 minutes. GPU node look up is slower than for regular nodes.
+| Pool | Instance | GPU | VRAM | vCPU | RAM | $/hr | Use case |
+|------|----------|-----|------|------|-----|------|----------|
+| gpu-3g | g6f.xlarge | partial L4 | 3 GB | 4 | 16 GB | $0.24 | Small inference, embedding lookups |
+| gpu-6g | g6f.2xlarge | partial L4 | 6 GB | 8 | 32 GB | $0.49 | Small/medium inference, light ML |
+| gpu-12g | g6f.4xlarge | partial L4 | 12 GB | 16 | 64 GB | $0.98 | Medium inference, smaller training jobs |
+| gpu-16g | g4dn.2xlarge | 1× T4 | 16 GB | 8 | 32 GB | $0.75 | Last-resort GPU where nothing newer exists |
+| gpu-24g | g6.2xlarge / g5.2xlarge | 1× L4 / A10G | 24 GB | 8 | 32 GB | $0.98 | UMAP, sequence search, standard ML |
+| gpu-48g | g6e.2xlarge | 1× L40S | 48 GB | 8 | 64 GB | $2.36 | Large language models, structure prediction |
+| gpu-96g | g6e.12xlarge | 4× L40S | 4× 48 GB | 48 | 384 GB | $10.59 | Multi-GPU, large model complexes |
 
 ## 1. Deploy CloudFormation stack
 
 ### Step 1. Create stack
 
-Open the AWS Console and navigate to **CloudFormation → Create Stack → With new resources (standard)**.
+**CloudFormation → Create Stack → With new resources (standard)**:
 
-- **Prerequisite - Prepare template** - Choose an existing template
-- **Specify template** - Amazon S3 URL
-    - Paste the URL in "Amazon S3 URL" field:
-      `https://platforma-cloudformation.s3.eu-central-1.amazonaws.com/cloudformation-eks-1-35.yaml`
-
-  Leave **Deployer asset base URL** empty.
-- Press "Next"
+- **Prepare template**: Choose an existing template
+- **Specify template**: Amazon S3 URL `https://platforma-cloudformation.s3.eu-central-1.amazonaws.com/cloudformation-eks-1-35.yaml`
+- Leave **Deployer asset base URL** empty.
 
 ![create-stack-step-1.png](images/create-stack-step-1.png)
 
 ### Step 2. Specify stack details
 
-Enter a **stack name** (e.g. `platforma-prod`). This identifies the stack in the AWS Console.
+Enter a **stack name** (for example `platforma-prod`). The parameter descriptions in the Console have the full detail.
 
 ### Cluster
 
-| Parameter           | Default             | Description                        |
-|---------------------|---------------------|------------------------------------|
-| Cluster name        | `platforma-cluster` | EKS cluster name                   |
-| Platforma namespace | `platforma`         | Kubernetes namespace for Platforma |
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| Cluster name | `platforma-cluster` | EKS cluster name |
+| Platforma namespace | `platforma` | Kubernetes namespace for Platforma, the controllers and the IRSA trust policies |
+| System node AZ | `a` | AZ suffix for the system and Platforma backend nodes. The database and log EBS volumes are zonal. On an existing deployment, set it to the AZ of the `platforma-database` PV. |
 
 ![CloudFormation parameters — cluster](images/cf-parameters-1.png)
 
 ### Networking
 
-| Parameter          | Default                | Description                                                                                                                                                                                 |
-|--------------------|------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| VPC ID             | *(empty = create new)* | Leave empty to create a new VPC, or provide an existing VPC ID                                                                                                                              |
-| Private subnet IDs | *(leave as-is)*        | 3 private subnets (one per AZ) — required when using an existing VPC. The field shows `,,` by default — **do not clear it**; CloudFormation needs this placeholder when creating a new VPC. |
-| Public subnet IDs  | *(leave as-is)*        | 3 public subnets — required for ALB when using an existing VPC. Same `,,` placeholder applies.                                                                                              |
-| VPC CIDR           | `10.0.0.0/16`          | CIDR for the new VPC (ignored with existing VPC)                                                                                                                                            |
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| VPC ID | *(empty = create new)* | Or an existing VPC ID |
+| Private subnet IDs | `,,` | Exactly 3 private subnets (one per AZ), required with an existing VPC. **Do not clear the `,,` placeholder** when creating a new VPC. |
+| Public subnet IDs | `,,` | Exactly 3 public subnets for the ALB, required with an existing VPC. Same placeholder rule. |
+| VPC CIDR | `10.0.0.0/16` | CIDR for a new VPC. Ignored with an existing VPC. |
 
 ### DNS / TLS (required)
 
-| Parameter                  | Description                                               |
-|----------------------------|-----------------------------------------------------------|
-| **Route53 hosted zone ID** | **Your hosted zone ID (e.g. `Z0123456789ABCDEF`)**        |
-| **Domain name**            | **Endpoint for Platforma (e.g. `platforma.example.com`)** |
+| Parameter | Description |
+|-----------|-------------|
+| **Route53 hosted zone ID** | For example `Z0123456789ABCDEF` |
+| **Domain name** | Platforma endpoint, for example `platforma.example.com` |
 
-Both fields are **required**. The Desktop App requires TLS with a valid certificate — IP addresses and self-signed
-certificates do not work.
-
-You need a domain you own (e.g. `platforma.example.com`) and a Route53 hosted zone for it. The stack requests an ACM
-certificate and validates it automatically by writing a DNS record to your hosted zone.
-
-If you don't have a domain yet, see [How to register a domain in AWS](domain-guide.md).
+The stack requests an ACM certificate and validates it with a DNS record in the hosted zone. IP addresses and self-signed certificates do not work with the Desktop App.
 
 ![CloudFormation parameters — networking and DNS/TLS](images/cf-parameters-2.png)
 
 ### Platforma
 
-| Parameter              | Default               | Description                                                                                                                                                      |
-|------------------------|-----------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Deploy Platforma       | `true`                | Set to `true` to deploy Platforma after infrastructure is ready. When `false`, the stack deploys only infrastructure and controllers — useful for testing first. |
-| **License key**        | **(required)**        | **Platforma license key.**                                                                                                                                       |
-| Platforma version      | *(empty)*             | Leave empty to use the version built into the template. On stack update with a new template, an empty value automatically picks up the new version. Set explicitly to pin a specific version. |
-| Custom container image | *(empty)*             | Override the default Platforma container image. Leave empty to use the chart default.                                                                            |
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| Deploy Platforma | `true` | `false` deploys only infrastructure and controllers (Kueue, AppWrapper, Cluster Autoscaler, ALB Controller, External DNS). |
+| **License key** | **(required)** | Required when Deploy Platforma is `true`. |
+| Platforma version | *(empty)* | Empty uses the template's built-in version and follows it on template updates. Set a semver to pin. |
+| Custom container image | *(empty)* | Override the Platforma server image. Empty uses the chart default. |
+| Platforma Helm chart | *(empty)* | Custom chart as `oci://...`. Empty uses `oci://ghcr.io/milaboratory/platforma-helm/platforma`. |
+| Secrets revision | `1` | Keep `1` on a new stack. Raise it in a stack update to run the Platforma deployer again, for example after you change a secret parameter ([Changing a secret](#changing-a-secret)). |
 
 ![CloudFormation parameters — Platforma and authentication](images/cf-parameters-3.png)
 
 ### Authentication
 
-Platforma accepts **any number of login sources at once**. Each source is an
-independent parameter slot, so an SSO tenant with a local break-glass account,
-or SSO plus a corporate directory, is a normal configuration rather than a
-special case.
+Any number of login sources can run at once. A source turns on when its own parameters are filled in. There is no selector parameter.
 
-| Parameter            | Default   | Description |
-|----------------------|-----------|-------------|
-| Sso provider         | `none`    | `google` or `entra` to enable OIDC single sign-on; `none` for no SSO. See [SSO (OIDC)](#sso-oidc). |
-| Ldap server          | *(empty)* | LDAP / Active Directory URL, e.g. `ldaps://ldap.example.com:636`. **Setting it enables LDAP login.** |
-| Enable local users   | `false`   | Add a local htpasswd login source. Typically the break-glass account that still works when the IdP or directory is unreachable. |
-| Htpasswd content     | *(empty)* | Pre-generated htpasswd string for the local source. When empty, the stack generates a random password for a single `platforma` account and stores it in SSM Parameter Store (see Step 2). Generate manually with `htpasswd -nB username`. |
-| Admin users          | *(empty)* | Grant admin to logins matching these full-match regexps, on every configured source. Semicolon-separated, e.g. `alice@example\.com;.*@admins\.example\.com`. Escape metacharacters in a literal login (`user\.name`). See [Admin logins](#admin-logins-adminusers). |
-| Show user list       | `true`    | Set `false` on multitenant instances so users of one tenant cannot enumerate another's. |
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| Google client ID / secret | *(empty)* | Turns on Google SSO. See [SSO (OIDC)](#sso-oidc). |
+| Entra issuer / tenant ID / client ID | *(empty)* | Turns on Entra SSO. See [SSO (OIDC)](#sso-oidc). |
+| Ldap server | *(empty)* | LDAP / AD URL, for example `ldaps://ldap.example.com:636`. **Setting it turns on LDAP login.** |
+| Enable local users | `false` | Adds a local htpasswd source, typically a break-glass account for when the IdP or directory is down. |
+| Htpasswd content | *(empty)* | htpasswd lines for the local source (`htpasswd -nB username`). Empty: the stack generates one `platforma` account and stores its password in SSM. See [Operator-managed htpasswd](#operator-managed-htpasswd-recommended-for-multi-user) for the limits. |
+| Admin users | *(empty)* | Semicolon-separated full-match regexps that grant admin on every source. See [Admin logins](#admin-logins-adminusers). |
+| Show user list | `true` | `false` on multitenant instances, so users of one tenant cannot list another tenant's users. |
 
-Every install also carries a built-in `admin` login, generated by the deployer
-and readable from the stack Outputs — see [Admin credential](#admin-credential)
-below. A stack with no auth parameter has only that login; it does **not** fall
-back to a local `platforma` account.
-
-`AdminUsers` patterns are applied to **every** configured source, because the
-backend evaluates a login only against the rules of the source that
-authenticated it. So a login that appears in two sources holds admin through
-either one.
+Every install also has a built-in admin login. See [Admin credential](#admin-credential). A stack with no auth parameter has only that login. It does **not** fall back to a local account.
 
 #### Combinations
 
-| Goal                          | Parameters |
-|-------------------------------|------------|
-| Google SSO only               | `GoogleClientId`, `GoogleClientSecret` |
-| Google **and** Entra          | both IdPs' parameters; the login screen offers both |
-| SSO + local break-glass       | `GoogleClientId`, `GoogleClientSecret`, `EnableLocalUsers=true` |
-| SSO + corporate directory     | `EntraClientId`, `EntraIssuer`, `LdapServer=ldaps://…` |
-| LDAP + local break-glass      | `LdapServer=ldaps://…`, `EnableLocalUsers=true` |
-| All three                     | all of the above |
+| Goal | Parameters |
+|------|------------|
+| Google SSO only | `GoogleClientId`, `GoogleClientSecret` |
+| Google **and** Entra | both IdPs' parameters. The login screen offers both. |
+| SSO + local break-glass | `GoogleClientId`, `GoogleClientSecret`, `EnableLocalUsers=true` |
+| SSO + corporate directory | `EntraClientId`, `EntraIssuer`, `LdapServer=ldaps://…` |
+| LDAP + local break-glass | `LdapServer=ldaps://…`, `EnableLocalUsers=true` |
+| All three | all of the above |
 
-The stack always configures the multi-provider `auth.providers` scheme
-(backend ≥ 4.3.0), under the fixed provider ids `google`/`entra`, `corp`,
-`local`, and the built-in `admin`, whatever combination of sources is
-configured.
+The stack always renders the multi-provider `auth.providers` scheme (backend ≥ 4.3.0) with fixed provider ids `google`, `entra`, `corp` (LDAP), `local` and the built-in `admin`.
 
-> **Changing the set of login sources forces every user to sign in again.** The
-> JWT signing key is derived from the configured source set, so adding or
-> removing one invalidates all existing sessions exactly once. Plan it like a
-> restart.
+> **Changing the set of login sources forces every user to sign in again.** The JWT signing key is derived from the source set, so adding or removing a source invalidates all sessions once. Plan it like a restart.
 
-When an SSO source is added to a stack that previously had SSO as its *only*
-source, users are matched on their email address so they adopt the records they
-already own rather than getting fresh, empty accounts. One cosmetic side effect:
-the adopted record keeps its stored login for a single sign-in, so the Desktop
-App may show an opaque subject id once before refreshing to the address.
+When SSO was the only source and you add another, users are matched on their email address, so they keep their existing records. The adopted record keeps its stored login: a record is never renamed. If that login is an opaque subject id, for example in a record made with the legacy single-provider SSO flags, the Desktop App keeps showing it.
 
-For LDAP, fill in the remaining LDAP parameters (bind DN template *or* search
-user + search rules — the two bind modes are mutually exclusive). See the
-parameter descriptions in the CloudFormation Console for details.
+LDAP has two bind modes, and they are mutually exclusive: bind DN template (`LdapBindDN`), or search user + search rules (`LdapSearchUser`, `LdapSearchPassword`, `LdapSearchRules`).
 
 #### Deprecated: `AuthMethod`
 
-CloudFormation cannot hide parameters. `AuthMethod` is moved to the last
-parameter group so the Console auth section is only the source fields; leave
-its previous value unchanged on existing stacks.
+CloudFormation cannot hide parameters, so `AuthMethod` is in the last parameter group. Leave its value unchanged on existing stacks. New stacks leave it empty.
 
-A non-empty `AuthMethod` is **appended after** the slot sources and before
-the built-in admin (the same source is not added twice). An htpasswd stack
-can add Google SSO without clearing `AuthMethod`. New stacks leave it empty.
-
-Adding a source still re-derives the JWT signing key, so budget one forced
-re-login when the set of sources changes.
+A non-empty `AuthMethod` adds one more source after the slot sources and before the built-in admin. The same source is not added twice, so an htpasswd stack can add Google SSO without clearing `AuthMethod`.
 
 | `AuthMethod` | Source it adds |
 |--------------|----------------|
-| `htpasswd`   | local htpasswd (`EnableLocalUsers`) |
-| `ldap`       | LDAP (`LdapServer` must still be set) |
-| `google`     | Google SSO |
-| `entra`      | Entra SSO |
+| `htpasswd` | local htpasswd (`EnableLocalUsers`) |
+| `ldap` | LDAP (`LdapServer` must still be set) |
+| `google` | Google SSO |
+| `entra` | Entra SSO |
 
 #### Admin logins: `AdminUsers`
 
-`AdminUsers` grants the admin role to every login matching one of its
-semicolon-separated full-match regular expressions, e.g.
-`alice@example\.com;.*@admins\.example\.com`. Escape metacharacters in a literal login
-(`user\.name`). The admin role has the same access as the controller role.
+- Semicolon-separated full-match regexps, for example `alice@example\.com;.*@admins\.example\.com`. Escape metacharacters in a literal login (`user\.name`).
+- Applied to **every** source, because the backend checks a login only against the rules of the source that authenticated it.
+- The admin role has the same access as the controller role.
+- The matched login is the email for Google, the `preferred_username` claim for Entra, the authenticated directory username for LDAP, and the htpasswd username for local users.
+- The built-in admin login needs no pattern. Leave `AdminUsers` empty if it is the only administrator you need.
 
-The patterns apply to **every configured login source**, which is what the
-single `--admin-user` flag has always meant. The login they match is the email
-for Google, the `preferred_username` claim for Entra, the username the
-directory authenticated for LDAP, and the htpasswd username for local users.
-
-Stacks created before this parameter became the only admin list may still carry
-per-source grants from `SsoAdminUsers` / `LdapAdminUsers` / `LocalAdminUsers`.
-Those parameters are gone, but the grants are not: on the first deploy after the
-upgrade the deployer reads them off the running release and pins them in the
-`platforma-legacy-admin-grants` ConfigMap, then re-applies them to the same
-provider ids on every later deploy. They are additive with `AdminUsers`. To drop
-one, edit or delete that ConfigMap.
-
-The built-in `admin` login is excluded — it is an administrator on its own and
-needs no pattern. Leave `AdminUsers` empty if the built-in admin is the only
-administrator you need.
+Legacy per-source grants (`SsoAdminUsers` / `LdapAdminUsers` / `LocalAdminUsers`) are no longer parameters, but their grants stay. On the first deploy after the upgrade the deployer reads them from the running release and pins them in the `platforma-legacy-admin-grants` ConfigMap. Every later deploy re-applies them to the same provider ids, in addition to `AdminUsers`. To drop one, edit or delete that ConfigMap.
 
 #### SSO (OIDC)
 
-Entra uses a **public/native OAuth client** — no client secret is stored
-anywhere. Google requires a confidential client, so `GoogleClientSecret` is
-stored in the `platforma-sso-client-secret` Kubernetes Secret.
+CloudFormation does not create the IdP application. Register an application for Platforma in your IdP first, with the PKCE flow.
 
-You need first to create/register new SSO application in your OIDC provider service. Choose PKCE flow for this new application you create for Platforma.
+| IdP | Turns on when set | Also required | Predefined / derived |
+|-----|-------------------|---------------|----------------------|
+| Google | `GoogleClientId` | `GoogleClientSecret` | issuer `https://accounts.google.com`, scopes, prompt |
+| Entra | `EntraClientId`, `EntraTenantId` or `EntraIssuer` | `EntraClientId`, plus `EntraIssuer` or `EntraTenantId` | Issuer URL preferred. A tenant GUID derives `https://login.microsoftonline.com/{tenant}/v2.0`. |
 
-CloudFormation does NOT configure SSO integration for you. It only configures Platforma Backend to integrate with existing SSO infrastructure your company already has. If you don't have SSO - configure it first to use this feature.
+- Entra uses a public/native OAuth client. No client secret is stored.
+- Google needs a confidential client. `GoogleClientSecret` is stored in the `platforma-sso-client-secret` Secret. A further IdP with a secret would use `platforma-sso-client-secret-<provider-id>`.
+- The `GoogleConfigRequired` and `EntraConfigRequired` rules fail stack creation when required parameters are missing.
+- Discovery is read from `{issuer}/.well-known/openid-configuration` at runtime.
+- Flags not exposed here (`subject-token-source`, `jwt-algorithm`, `redirect-port`) use backend defaults. To change them, use the [advanced installation](advanced-installation.md) path (`auth.sso.*` or `app.extraArgs`).
 
-There is no SSO selector parameter. **An IdP turns on by having its own
-parameters filled in**, so fill the console group matching your IdP — or both
-groups to offer both logins:
-
-| IdP     | Turns on when set                      | Also required            | Predefined / derived                                  |
-|---------|----------------------------------------|--------------------------|-------------------------------------------------------|
-| Google  | `GoogleClientId`                       | `GoogleClientSecret`     | issuer `https://accounts.google.com`, scopes, prompt  |
-| Entra   | `EntraClientId`, `EntraTenantId` or `EntraIssuer` | `EntraClientId`, plus `EntraIssuer` or `EntraTenantId` | issuer URL preferred; tenant GUID auto-derives `https://login.microsoftonline.com/{tenant}/v2.0` |
-
-Each IdP that needs a client secret gets its own Kubernetes Secret. Google keeps
-the original `platforma-sso-client-secret` name; any further IdP would use
-`platforma-sso-client-secret-<provider-id>`.
-
-A `*ConfigRequired` rule fails stack-create if a method's required parameters are missing.
-Discovery is fetched from `{issuer}/.well-known/openid-configuration` at runtime.
-
-The advanced backend flags not exposed here (`subject-token-source`, `jwt-algorithm`,
-`redirect-port`) fall back to backend defaults. To override them, use the chart's `auth.sso.*`
-block or `app.extraArgs` via the [advanced-installation](advanced-installation.md) path.
-
-> **Switching an existing instance's auth method (e.g. LDAP→SSO) is a manual operation** — see the
-> [LDAP→SSO migration runbook](../../ldap-to-sso-migration.md). It is not automated by this installer and
-> carries identity-remap, lockout, and session-loss risks.
+> **Switching an existing instance's auth method (for example LDAP→SSO) is a manual operation.** See the [LDAP→SSO migration runbook](../../ldap-to-sso-migration.md). This installer does not automate it, and it carries identity-remap, lockout and session-loss risks.
 
 ### Cluster sizing
 
-1. Open [Service Quotas console](https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-1216C47A)
-2. Find "Applied account-level quota value" (see the screenshot). This is the maximum number of vCPUs your account can launch.
+1. Open the [Service Quotas console](https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-1216C47A) (Running On-Demand Standard instances, `L-1216C47A`) and read "Applied account-level quota value".
    ![service-quotas.png](images/service-quotas.png)
-3. In **Deployment size (controls parallelism)** select the maximum available size from the table below. Request an increase if
-   needed. The stack checks the quota during deployment and fails with an error if it is too low.
+2. In **Deployment size (controls parallelism)**, pick the largest size your quota allows, or request an increase.
 
-| Size     | Recommended vCPU quota | Max single-job     | Largest batch node | Approximate parallelism<br>(samples in parallel) | GPU nodes                        |
-|----------|------------------------|--------------------|--------------------|--------------------------------------------------|----------------------------------|
-| `small`  | ~400                   | 62 vCPU / 484 GiB  | `r7i.16xlarge`     | ~4 large or ~16 small jobs                       | ~1 medium (48GiB) to ~2 small (3GiB) jobs |
-| `medium` | ~950                   | 94 vCPU / 733 GiB  | `r7i.24xlarge`     | ~8 large or ~32 small jobs                       | ~1 big to ~4 small jobs          |
-| `large`  | ~1900                  | 94 vCPU / 733 GiB  | `r7i.24xlarge`     | ~16 large or ~64 small jobs                      | ~2 big to ~8 small jobs          |
-| `xlarge` | ~3400                  | 126 vCPU / 973 GiB | `r8i.32xlarge`     | ~32 large or ~128 small jobs                     | ~4 big to ~16 small jobs         |
+| Size | Recommended vCPU quota | Pre-flight minimum | Max single job | Largest batch node | Approx. parallelism (samples) | GPU nodes max (3g/6g/12g/24g/48g/96g) |
+|------|------------------------|--------------------|----------------|--------------------|-------------------------------|---------------------------------------|
+| `small` | ~400 | 190 | 62 vCPU / 484 GiB | `r7i.16xlarge` | ~4 large or ~16 small | 2/2/1/1/1/1 |
+| `medium` | ~950 | 410 | 94 vCPU / 733 GiB | `r7i.24xlarge` | ~8 large or ~32 small | 4/3/2/2/2/1 |
+| `large` | ~1900 | 756 | 94 vCPU / 733 GiB | `r7i.24xlarge` | ~16 large or ~64 small | 8/6/4/4/4/2 |
+| `xlarge` | ~3400 | 1700 | 126 vCPU / 973 GiB | `r8i.32xlarge` | ~32 large or ~128 small | 16/12/8/8/8/4 |
 
-`medium` and above additionally provision high-memory batch node groups
-(`r7i.24xlarge` — 96 vCPU / 768 GiB, and `r8i.32xlarge` — 128 vCPU / 1024 GiB),
-both scale-from-zero so they cost nothing while idle. `small` and `medium` do
-not get them, which is why `small`'s max single-job size stays at 62 vCPU / 484 GiB.
-`medium` gains the 768 GiB tier because memory demand is driven by sample
-quality, not project size: a single poor-quality sample needing heavy error
-correction can require 600+ GiB while every other sample in the same project
-runs comfortably. Below that ceiling such a sample is silently reduced to the
-limit and then dies out of memory.
+- **Pre-flight minimum**: the Platforma deployer fails if the quota is below the Kueue batch + UI queue CPU. It skips the check (with a warning) if it cannot read the quota (`servicequotas:GetServiceQuota`).
+- `medium` and above add a scale-from-zero `r7i.24xlarge` group (96 vCPU / 768 GiB). `xlarge` also adds `r8i.32xlarge` (128 vCPU / 1024 GiB). `small` gets neither.
+- `medium` gets the 768 GiB tier because memory demand follows sample quality, not project size. One poor-quality sample that needs heavy error correction can need 600+ GiB. A request above the ceiling is reduced to the ceiling, and the job then dies out of memory.
+- `xlarge` in ap-northeast-3 (no `r8i.32xlarge`) skips that group and caps a job at 94 vCPU / 733 GiB.
+- The max single job is one node's *allocatable* memory, measured on a live node (486.94 GiB on `r7i.16xlarge`, 735.38 GiB on `r7i.24xlarge`, 975.37 GiB on `r8i.32xlarge`), as `floor(measured) − 2 GiB`. Do not raise a ceiling above its node's allocatable: such a job passes Kueue admission and then stays `Pending` forever. The chart does not check this.
+- UI queue quota is fixed at 64 vCPU / 256 GiB for every size.
 
-The max single-job figures are one node's *allocatable* memory — raw capacity
-minus kubelet reserve and the eviction threshold. A job may not request more
-than this: Kueue would admit it and the pod would then stay `Pending` forever.
-Every figure is measured on a live node — 486.94 GiB on `r7i.16xlarge`,
-735.38 GiB on `r7i.24xlarge`, 975.37 GiB on `r8i.32xlarge` — and the ceiling is
-`floor(measured) − 2 GiB` for DaemonSet overhead and safety margin. The chart
-refuses to deploy if a ceiling ever exceeds the node it is paired with, so this
-cannot silently drift.
-
-Raising the deployment size raises the recommended vCPU quota — the stack's
-pre-flight check fails if your account quota is below what the Kueue queue is
-sized for.
-
-
-| Parameter       | Default | Description                                                                                                                                                                                                                                                                                                            |
-|-----------------|---------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Deployment size | `small` | Controls node group scaling limits, Kueue quotas, and the max single-job size. `small` caps a single job at 62 vCPU / 484 GiB; `medium`/`large` raise it to 94 vCPU / 733 GiB and `xlarge` to 126 vCPU / 973 GiB by adding high-memory batch node groups (see the table above). |
-| Enable GPU      | `true`  | Provision GPU node groups (all 6 tiers, scale-from-zero). Set to `false` to deploy in regions without GPU instance availability or to skip GPU costs entirely. When disabled, blocks gating on `feats.hasGpu` run their CPU fallback path; `.gpuMemory()` requests fail with a clear error instead of hanging. |
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| Deployment size | `small` | Node group limits, Kueue quotas and the max single job (table above). |
+| Enable GPU | `true` | Provision the GPU pools the region offers (scale from zero). `false` for regions without GPUs or to avoid GPU cost. Then blocks gating on `feats.hasGpu` use their CPU fallback, and `.gpuMemory()` requests fail with a clear error instead of hanging. |
 
 ![CloudFormation parameters — cluster sizing](images/cf-parameters-4.png)
 
 ### Storage
 
-| Parameter            | Default            | Description                                             |
-|----------------------|--------------------|---------------------------------------------------------|
-| S3 bucket name       | *(auto-generated)* | Auto-generates as `platforma-<ClusterName>-<random>`. Each stack gets a unique name, so retries never collide with retained buckets. |
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| S3 bucket name | *(auto-generated)* | Empty generates `platforma-<ClusterName>-<random>`, unique per stack, so retries never collide with retained buckets. The bucket is retained on stack deletion. |
 
 ![CloudFormation parameters — storage and data libraries](images/cf-parameters-5.png)
 
 ### Data libraries
 
-Configure up to 3 external S3 buckets containing your sample data. Each library needs a name and a bucket. Access keys are
-optional — when omitted, the stack creates an IAM role for read-only access to the bucket.
+Up to 3 external S3 buckets with sample data.
 
-| Parameter               | Description                                                              |
-|-------------------------|--------------------------------------------------------------------------|
-| Library name            | Display name in the Desktop App                                          |
-| Library bucket          | S3 bucket name                                                           |
-| Library region          | S3 region — required if bucket is in a different region than the cluster |
-| Access key / Secret key | Leave both empty for IAM-role-based access, or provide both for explicit credentials |
+| Parameter | Description |
+|-----------|-------------|
+| Enable demo library | Default `true`. Adds the read-only demo data library. |
+| Library name | Display name in the Desktop App. Default `library-<N>`. |
+| Library bucket | S3 bucket name. The library is skipped when empty. |
+| Library region | Required if the bucket is in another region than the cluster |
+| Access key / Secret key | Both empty: the stack grants the Platforma IRSA roles read-only access to the bucket. Otherwise set both. |
 
 ### Step 3. Create the stack
 
-- At the bottom of the page, check "I acknowledge that...". 
-- Press "Next"
+Check "I acknowledge that..." and press **Next**.
 
 ### Step 4. Review and create
 
-**Re-check minimal required parameters:**
-- Stack name: just a name of your stack
-- Google / Entra parameters, LdapServer, EnableLocalUsers
-- DataLibrary[N] parameters: your samples libraries configuration 
-- DomainName & HostedZoneId: domain to make Platforma available
-- LicenseKey: check not empty
+Re-check: stack name, auth parameters (Google / Entra, `LdapServer`, `EnableLocalUsers`), `DataLibrary[N]*`, `DomainName` and `HostedZoneId`, and that `LicenseKey` is not empty. Press **Submit**.
 
-Scroll down and press "Submit". The stack takes **~20 minutes**. 
+The stack takes **~20 minutes**:
 
-During this time it:
+1. Creates the EKS cluster, node groups, VPC (if needed), EFS, S3 bucket and IAM roles.
+2. CodeBuild installs Kueue, AppWrapper, Cluster Autoscaler, ALB Controller and External DNS.
+3. If `DeployPlatforma=true`: installs Platforma with the namespace, license secret and auth secrets.
 
-1. Creates the EKS cluster, node groups, VPC (if needed), EFS, S3 bucket, IAM roles
-2. Installs Kueue, AppWrapper, Cluster Autoscaler, ALB Controller, External DNS via CodeBuild
-3. If `DeployPlatforma=true` (default): installs Platforma, creates the namespace, license secret, and auth secret
+Secret parameters (`LicenseKey`, `HtpasswdContent`, `LdapSearchPassword`, `GoogleClientSecret`, `DataLibrary[N]AccessKey` / `SecretKey`) are `NoEcho`: the console and the API show `****`. Each one that has a value, except the access key IDs, is kept in a Secrets Manager secret `platforma/<ClusterName>/<stack-id>/<name>`, and the deployer reads it from there, so the CodeBuild console shows only the secret ARN. The deploy trigger (a custom resource) gets only the secret ARNs and `SecretsRevision`, never the values. The stack deletes these secrets when it is deleted (with the Secrets Manager recovery window).
 
 ## 2. After installation
-Go to the **Outputs** tab and note the values below. You will need them in the next steps:
+
+**Outputs** tab:
 
 | Output | Description |
 |--------|-------------|
-| `PlatformaUrl` | URL to connect from the Desktop App |
-| `DefaultUsername` | Login username of the auto-generated local account (local logins enabled) |
-| `UsersPasswordSSMPath` | SSM path for that auto-generated password (local logins enabled) |
-| `UsersPasswordSSMConsole` | Direct link to the SSM parameter in the AWS Console |
-| `AdminUsername` | Login username of the built-in admin account (every install) |
-| `AdminPasswordSSMPath` | SSM path for the admin password (every install) |
-| `AdminPasswordSSMConsole` | Direct link to the admin SSM parameter in the AWS Console |
-| `S3BucketOutput` | S3 bucket name (retained on stack deletion — note this for cleanup) |
-| `ClusterName` | EKS cluster name (for kubectl access) |
+| `PlatformaUrl` | URL for the Desktop App |
+| `AdminUsername` | Username of the built-in admin login (`platforma`). Every install. |
+| `AdminPasswordSSMPath` / `AdminPasswordSSMConsole` | SSM path / Console link for the admin password. Every install. |
+| `DefaultUsername` | Username of the auto-generated local account (`platforma`). Only with local users enabled. |
+| `UsersPasswordSSMPath` / `UsersPasswordSSMConsole` | SSM path / Console link for that password. Only with local users enabled and `HtpasswdContent` empty. |
+| `S3BucketOutput` | S3 bucket. Retained on stack deletion, note it for cleanup. |
+| `ClusterName` | EKS cluster name. `aws eks update-kubeconfig --name <ClusterName> --region <Region>` |
 | `Region` | AWS region |
-| `HelmDeployerBuildProject` | CodeBuild logs for infra controllers |
-| `PlatformaDeployerBuildProject` | CodeBuild logs for Platforma deployment |
+| `HelmDeployerBuildProject` | CodeBuild logs for the infra controllers |
+| `PlatformaDeployerBuildProject` | CodeBuild logs for the Platforma deployment |
 
 ![CloudFormation outputs](images/cf-outputs.png)
 
----
-
 ### Retrieve the password
 
-If you left `HtpasswdContent` empty, the stack generated a random password and stored it in SSM Parameter Store.
-
-Open the `UsersPasswordSSMConsole` link from the Outputs tab (or navigate to **Systems Manager → Parameter Store** in your
-region). Find the parameter shown in `UsersPasswordSSMPath`, click **Show** to reveal the value.
-
-The username is `platforma`. The stack generates the password once and reuses it on subsequent deploys.
-
----
+With local users enabled and `HtpasswdContent` empty, the stack generates the password once (SSM `/<ClusterName>/platforma/users-password`) and reuses it on later deploys. Open `UsersPasswordSSMConsole` and click **Show**. The username is `DefaultUsername` (`platforma`).
 
 ### Admin credential
 
-Every install carries a built-in `admin` login, whatever other sources are configured. The deployer generates its password, keeps it in SSM Parameter Store, and applies it as the `platforma-admin-htpasswd` Secret. No parameter creates it and no parameter switches it off.
+Every install has a built-in admin login (provider id `admin`), whatever other sources are configured. No parameter creates or disables it. The deployer generates its password once, keeps it in SSM, and applies it as the `platforma-admin-htpasswd` Secret.
 
 ```bash
 aws ssm get-parameter --name /<ClusterName>/platforma/admin-password \
   --with-decryption --query Parameter.Value --output text
 ```
 
-Or use the `AdminPasswordSSMConsole` link from the Outputs tab. The username is `platforma`.
-
----
+Or use `AdminPasswordSSMConsole`. The username is the `AdminUsername` output (`platforma`).
 
 ## 3. Connect from Desktop App
 
-1. **Open** the Platforma Desktop App (download from [platforma.bio](https://platforma.bio) if needed)
-2. **Add** a new connection
-3. **Enter** the `PlatformaUrl` from the Outputs tab (e.g. `https://platforma.example.com`)
-4. **Log in** with username `platforma` and the password from Step 2
+1. In the Desktop App, add a new connection.
+2. Enter `PlatformaUrl` (for example `https://platforma.example.com`).
+3. Log in with the admin credential or another configured source.
 
 ![Platforma Desktop App — connect to remote server](images/desktop-app.png)
 
-ALB provisioning and DNS propagation take 1-3 minutes after the stack completes. If the connection fails right away,
-wait and retry.
+ALB provisioning and DNS propagation take 1-3 minutes after the stack completes. If the connection fails at first, wait and retry.
 
-### Ensure cluster routes GPU tasks properly
-
-Add block 'GPU Detection' and run it with default settings. First run may
-require up to 10-15 minutes. GPU node look up is slower than for regular nodes.
-
----
+To check GPU routing, add the **GPU Detection** block and run it with default settings. The first run can take 10-15 minutes, because GPU nodes start slower than regular nodes.
 
 ## Updating Platforma
 
-To update Platforma, replace the CloudFormation template URL with the new version and update the stack:
+1. **CloudFormation → Stacks → your stack → Update → Replace current template**.
+2. Paste the new template S3 URL.
+3. Leave `PlatformaVersion` empty to use the new template's built-in version, or set a version to pin it.
 
-1. Go to **CloudFormation → Stacks → select your stack → Update → Replace current template**
-2. Paste the new template S3 URL
-3. Click through the parameters — if `PlatformaVersion` is empty (the default), the new template's built-in
-   version is used automatically. No need to type anything.
-4. To pin a specific version instead, enter it explicitly in the `PlatformaVersion` field.
+Only the Platforma deployer CodeBuild project runs. Infrastructure stays unchanged. Generated passwords persist: the deployer reads them from SSM on each deploy. Backups and update policy: [Backups and updates](https://docs.platforma.bio/installation/kubernetes/backups-and-updates).
 
-Only the Platforma deployer CodeBuild project runs — infrastructure stays unchanged.
-The auto-generated password persists across updates. The deployer reads it from SSM on each deploy.
+### Changing a secret
 
----
+The deploy trigger does not get the values of the secret parameters (`LicenseKey`, `HtpasswdContent`, `LdapSearchPassword`, `GoogleClientSecret`, `DataLibrary[N]AccessKey` / `SecretKey`). A changed value alone updates the Secrets Manager secret, but does not run the deployer again. To apply a new value:
+
+1. **CloudFormation → Stacks → your stack → Update → Use current template**.
+2. Enter the new value of the secret parameter.
+3. Set `SecretsRevision` to a larger number (for example, `1` → `2`).
+
+The deployer runs again and reads the new value from Secrets Manager. You do not have to raise `SecretsRevision` when you set a secret parameter that was empty, or clear one that had a value: the trigger sees that the secret was added or removed.
 
 ## Operator-managed htpasswd (recommended for multi-user)
 
-The `HtpasswdContent` CloudFormation parameter has a ~4 KiB hard limit (≈ 45 users) and — more importantly — anything passed through it is stored **plaintext** in the deployer's CodeBuild project and in every historical build's env vars. For any production multi-user setup, manage the `platforma-htpasswd` Kubernetes Secret directly with `kubectl`: the content stays out of every AWS API surface, and the deployer preserves it across upgrades.
+`HtpasswdContent` has a 4096-character limit (~45 users). Its value is kept in a Secrets Manager secret, and the deployer CodeBuild project shows only the secret ARN. Stacks created or updated with an older template kept the value in **plain text** in the CodeBuild environment variables: those projects and their old builds still show it (visible with `codebuild:BatchGetProjects` / `BatchGetBuilds`). For production multi-user setups, leave it empty and manage the `platforma-htpasswd` Secret with `kubectl`. The deployer does not overwrite a Secret that lacks its `platforma.bio/managed-by=deployer` annotation.
 
 ### Set up
 
-Leave `HtpasswdContent` empty in CloudFormation and create the Secret yourself:
-
 ```bash
-# Build the htpasswd file locally (-c creates, -B = bcrypt; first user only uses -c)
+# -c creates the file (first user only), -B = bcrypt
 htpasswd -cB ~/htpasswd alice
 htpasswd -B  ~/htpasswd bob
-htpasswd -B  ~/htpasswd carol
 
-# Apply to the cluster (kubectl apply is idempotent — safe to re-run)
 kubectl -n platforma create secret generic platforma-htpasswd \
   --from-file=htpasswd=$HOME/htpasswd \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# Force the Platforma pods to re-read the file
 kubectl -n platforma rollout restart deployment -l app.kubernetes.io/name=platforma
 ```
-
-The deployer detects this operator-managed Secret by the absence of its `platforma.bio/managed-by=deployer` annotation and **skips overwriting it** on subsequent CF upgrades.
 
 ### Add / remove users later
 
 ```bash
-htpasswd -B ~/htpasswd dave              # add a user
-htpasswd -D ~/htpasswd bob               # remove a user
+htpasswd -B ~/htpasswd dave              # add
+htpasswd -D ~/htpasswd bob               # remove
 
 kubectl -n platforma create secret generic platforma-htpasswd \
   --from-file=htpasswd=$HOME/htpasswd \
@@ -510,55 +340,31 @@ kubectl -n platforma create secret generic platforma-htpasswd \
 kubectl -n platforma rollout restart deployment -l app.kubernetes.io/name=platforma
 ```
 
-No CodeBuild trigger, no CFN involvement, no plaintext anywhere outside Kubernetes.
-
 ### Reset to auto-generated mode
-
-If you want to abandon operator management and let the deployer take over:
 
 ```bash
 kubectl -n platforma delete secret platforma-htpasswd
-# Then trigger the deployer (a no-op CF update won't re-run it):
-#   - bump the ForceUpdatePlatforma parameter in CloudFormation, OR
-#   - change a tracked parameter (e.g. PlatformaVersion)
 ```
 
-The next deployer run sees no Secret, falls into the auto-generate path, and stamps its own `platforma.bio/managed-by=deployer` marker.
-
----
+Then run the deployer again: raise `SecretsRevision` in a stack update (a stack update with no changes does not run it). The next run generates the Secret and stamps its `platforma.bio/managed-by=deployer` annotation.
 
 ## Troubleshooting
 
-### Stack stuck in CREATE_IN_PROGRESS after 20+ minutes
-
-The most common cause is ACM certificate validation failure. The stack creates an ACM certificate and validates it by
-writing a DNS record to your Route53 hosted zone. This fails silently if the hosted zone ID is wrong or the domain's NS
-records point elsewhere.
-
-Check certificate status in the AWS Console → **Certificate Manager** → your domain. If the certificate shows
-`PENDING_VALIDATION` after 5+ minutes, verify:
-
-1. The **Route53 hosted zone ID** parameter matches the actual zone that controls your domain's DNS
-2. Your domain's NS records are delegated to Route53
-
-### CodeBuild deployment failed
-
-Check the CodeBuild project logs — links are in the Outputs tab (`HelmDeployerBuildProject` and
-`PlatformaDeployerBuildProject`). Common causes:
-
-- **License key missing or invalid** — `LicenseKey` parameter is required when `DeployPlatforma=true`
-- **Helm chart version not found** — verify the `PlatformaVersion` parameter matches a published chart version
-- **vCPU quota exceeded** — the stack checks your AWS On-Demand vCPU quota before deploying. If it's too low, request an
-  increase at [Service Quotas console](https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-1216C47A)
-
----
+| Symptom | Cause / fix |
+|---------|-------------|
+| Stack in `CREATE_IN_PROGRESS` for 20+ minutes | Usually ACM validation. In **Certificate Manager**, a certificate still `PENDING_VALIDATION` after 5+ minutes means the hosted zone ID is wrong or the domain's NS records do not point to that Route53 zone. |
+| CodeBuild deployment failed | Read the logs (`HelmDeployerBuildProject`, `PlatformaDeployerBuildProject`). Common causes below. |
+| `LicenseKey is required` | `LicenseKey` is required when `DeployPlatforma=true`. |
+| Helm chart version not found | `PlatformaVersion` must match a published chart version. |
+| `vCPU quota (...) < needed (...)` | Request an increase in the [Service Quotas console](https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/L-1216C47A), or choose a smaller deployment size. |
 
 ## Cleanup
 
-Delete the CloudFormation stack: **CloudFormation → Stacks → select your stack → Delete**. The stack uninstalls all Helm
-releases, waits for ALB deprovisioning, and cleans up DNS records before deleting infrastructure.
+**CloudFormation → Stacks → your stack → Delete**. The stack uninstalls the Helm releases, waits for the ALB to be removed, and cleans up DNS records before it deletes the infrastructure.
 
-**S3 and EFS persist** after stack deletion to protect data. Delete them manually when you no longer need the data:
+**S3, EFS and the database and logs EBS volumes are retained** to protect data. The volumes use the `gp3-retain` StorageClass (reclaim policy `Retain`); on stacks created before it, the deployer sets `Retain` on their PVs. So they stay also when the PVCs or the namespace are deleted first. Delete them by hand when no longer needed:
 
-1. **S3 bucket** — go to **S3** in the Console, find the bucket (name from `S3BucketOutput` in the Outputs tab), empty it, then delete it
-2. **EFS filesystem** — go to **EFS** in the Console, find the filesystem (tagged with the cluster name), delete it
+1. **S3**: empty and delete the bucket from `S3BucketOutput`.
+2. **EFS**: delete the filesystem tagged with the cluster name.
+3. **EBS**: the helm-deployer CodeBuild log of the stack deletion shows `KEPT EBS volume (database|logs): vol-...`. Delete them with `aws ec2 delete-volume --volume-id vol-...`. The EBS CSI driver tags them with `kubernetes.io/created-for/pvc/name` = `platforma-database` / `platforma-logs`.
+4. **SSM master secret** `/<ClusterName>/platforma/master-secret`: it decrypts the secrets in the kept database, so the stack deletion keeps it. A new stack with the same `ClusterName` uses it again. Delete it with `aws ssm delete-parameter --name /<ClusterName>/platforma/master-secret` only together with the database volume.

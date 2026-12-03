@@ -28,11 +28,6 @@ data "google_service_account" "server" {
   project    = var.project_id
 }
 
-data "google_service_account" "jobs" {
-  account_id = "${var.resource_name_prefix}-jobs"
-  project    = var.project_id
-}
-
 # -- Primary GCS bucket — Platforma stores main artefacts here.
 #    Bucket name is either the user override or the platforma-${cluster}-${hex}
 #    auto-name. Discovery via data source rather than reconstructing the name

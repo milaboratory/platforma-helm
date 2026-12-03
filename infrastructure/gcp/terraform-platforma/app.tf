@@ -1,16 +1,26 @@
 # =============================================================================
-# Platforma namespace, auto-generated admin password, Helm release
+# Platforma Helm release
 # =============================================================================
+# No secret value goes through Terraform: install.sh keeps the values in
+# Secret Manager and creates the namespace and the Kubernetes Secrets with
+# kubectl before this module is applied. This module only names them:
+#   platforma-master-secret         master secret         (key master-secret)
+#   platforma-license               license key           (key MI_LICENSE)
+#   platforma-admin-htpasswd        admin login           (key htpasswd)
+#   platforma-htpasswd-provided     local users           (key htpasswd)
+#   platforma-ldap-search-password  LDAP search password  (key password)
+#   platforma-sso-client-secret     Google client secret  (key client-secret)
+#   platforma-datasource-<name>     S3 library keys       (access-key, secret-key)
 
 # -----------------------------------------------------------------------------
-# Data libraries — combine demo library (if enabled) with user-supplied list,
-# render as Helm `dataSources` values and create K8s Secrets for S3 entries
-# that carry credentials.
+# Data libraries — combine demo library (if enabled) with user-supplied list
+# and render as Helm `dataSources` values. An S3 entry with has_credentials
+# reads its keys from the Secret platforma-datasource-<name> (install.sh).
 # -----------------------------------------------------------------------------
 locals {
   # MiLaboratories' demo data library — same AWS S3 bucket the AWS CF stack
-  # uses, mounted cross-cloud from GKE. Credentials are public (read-only IAM
-  # user on a public dataset bucket — same pattern as AWS CF embeds).
+  # uses, mounted cross-cloud from GKE. Its read-only keys are public;
+  # install.sh writes them to the Secret platforma-datasource-milabs-demo-data.
   demo_data_library = var.enable_demo_data_library ? [{
     name              = "milabs-demo-data"
     type              = "s3"
@@ -20,16 +30,10 @@ locals {
     region            = "eu-central-1"
     endpoint          = ""
     external_endpoint = ""
-    access_key        = "AKIAXOL6R5EBCOHXV7PC"
-    secret_key        = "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"
+    has_credentials   = true
   }] : []
 
   all_data_libraries = concat(var.data_libraries, local.demo_data_library)
-
-  s3_libraries_with_creds = {
-    for lib in local.all_data_libraries : lib.name => lib
-    if lib.type == "s3" && lib.access_key != ""
-  }
 
   helm_data_sources = [
     for lib in local.all_data_libraries : merge(
@@ -60,7 +64,7 @@ locals {
           lib.region != "" ? { region = lib.region } : {},
           lib.endpoint != "" ? { endpoint = lib.endpoint } : {},
           lib.external_endpoint != "" ? { externalEndpoint = lib.external_endpoint } : {},
-          lib.access_key != "" ? {
+          lib.has_credentials ? {
             secretRef = {
               name           = "platforma-datasource-${lib.name}"
               accessKeyField = "access-key"
@@ -80,9 +84,8 @@ locals {
   # infra module creates (terraform-infra/gar.tf), so the cluster pulls from a same-region
   # mirror. Mirrors the AWS ecr_registry local (aws/terraform/platforma/data.tf). The repo id
   # must match terraform-infra: ${resource_name_prefix}-containers.
-  image_cache_registry         = "${var.region}-docker.pkg.dev/${var.project_id}/${var.resource_name_prefix}-containers"
-  default_docker_registry      = "${local.image_cache_registry}/milaboratories/pl-containers"
-  artifact_registry_login_host = "${var.region}-docker.pkg.dev"
+  image_cache_registry    = "${var.region}-docker.pkg.dev/${var.project_id}/${var.resource_name_prefix}-containers"
+  default_docker_registry = "${local.image_cache_registry}/milaboratories/pl-containers"
 
   auth_sources = {
     sso = (
@@ -91,7 +94,7 @@ locals {
       : (var.sso_provider == "none" ? "" : var.sso_provider)
     )
     ldap  = var.ldap_server != "" && (var.auth_method == "" || var.auth_method == "ldap")
-    local = var.enable_local_users || (var.auth_method == "htpasswd" && nonsensitive(var.htpasswd_content != ""))
+    local = var.enable_local_users || (var.auth_method == "htpasswd" && var.htpasswd_provided)
   }
 
   auth_combinable_variables_set = (
@@ -176,7 +179,7 @@ locals {
       bindDN      = var.ldap_search_user
       searchRules = var.ldap_search_rules
       },
-      var.ldap_search_password != "" ? {
+      var.ldap_search_password_set ? {
         bindPasswordSecretRef = {
           name = "platforma-ldap-search-password"
           key  = "password"
@@ -200,18 +203,20 @@ locals {
     length(local._auth_admin_regexps.local) > 0 ? { roles = { attrRegexps = local._auth_admin_regexps.local } } : {},
   )
 
+  # The admin password is in Secret Manager (<cluster_name>-admin-password);
+  # install.sh writes its htpasswd line to the Secret platforma-admin-htpasswd.
   _auth_entry_admin = {
     name  = "admin"
     type  = "htpasswd"
     title = "Administrator"
     htpasswd = {
-      credentials = [{
-        username = var.admin_username
-        password = random_password.admin.result
-      }]
+      secretName = "platforma-admin-htpasswd"
+      secretKey  = "htpasswd"
     }
     adminUsers = [var.admin_username]
   }
+
+  admin_password_secret_id = "${var.cluster_name}-admin-password"
 
   auth_providers = concat(
     local.auth_sources.sso == "google" ? [local._auth_entry_google] : [],
@@ -223,194 +228,28 @@ locals {
   )
 }
 
-resource "kubernetes_namespace" "platforma" {
+# Storage class for the database disk. It is the same as the GKE
+# "premium-rwo" class (pd-ssd), but with reclaim policy Retain: when the
+# database PVC or the namespace is deleted, the disk stays. The database is
+# customer data, and teardown.sh keeps it by default. The storage class of an
+# existing PVC cannot change, so the chart keeps the class of a PVC that
+# already exists (an install from an older version keeps "premium-rwo";
+# teardown.sh sets Retain on its PV).
+resource "kubernetes_storage_class" "database_retain" {
   metadata {
-    name = var.platforma_namespace
+    name = "platforma-database-retain"
   }
-  # No depends_on needed — install.sh applies the infra module (which creates
-  # the system node pool) before this module, so the cluster is fully ready
-  # by the time we plan here.
-}
-
-# Auto-generated admin password, stored in Secret Manager for retrieval.
-resource "random_password" "admin" {
-  length           = 24
-  special          = true
-  override_special = "-_.!@#%^*+=?"
-}
-
-resource "google_secret_manager_secret" "admin_password" {
-  secret_id = "${var.cluster_name}-admin-password"
-  project   = var.project_id
-
-  replication {
-    auto {}
+  storage_provisioner    = "pd.csi.storage.gke.io"
+  reclaim_policy         = "Retain"
+  volume_binding_mode    = "WaitForFirstConsumer"
+  allow_volume_expansion = true
+  parameters = {
+    type = "pd-ssd"
+    # Labels on the disk. GKE removes its own goog-k8s-* labels when the
+    # cluster is deleted; teardown.sh and install.sh find a kept database
+    # disk by these labels. Must match DB_DISK_LABELS in teardown.sh.
+    labels = "platforma-installation=${var.cluster_name},platforma-component=database"
   }
-  # secretmanager.googleapis.com is enabled by the infra module.
-}
-
-resource "google_secret_manager_secret_version" "admin_password" {
-  secret      = google_secret_manager_secret.admin_password.id
-  secret_data = random_password.admin.result
-}
-
-# =============================================================================
-# Master secret for Platforma security layer. 
-# Stored in Secret Manager (KMS-encrypted),
-# materialized as a Kubernetes Secret consumed by the chart via
-# masterSecret.secretName. Generated once and reused across applies via
-# Terraform state — destroy rotates it (same trade-off as admin_password).
-# =============================================================================
-
-# BYO support: when var.master_secret_secret_id is set, read the value from
-# Secret Manager via the Google provider. Only the secret *name* travels
-# through tfvars / the IM bundle; the value never leaves Secret Manager except
-# into TF state.
-#
-# When unset, random_id generates a fresh 256-bit base64 value on first apply;
-# its result is persisted in TF state, so subsequent applies don't rotate it.
-# Single path: Secret Manager is the source of truth. install.sh pre-creates
-# the secret + initial version (random on first run, MASTER_SECRET env value
-# when the operator wants to pin or rotate). TF reads the latest version via
-# the Google provider — no gcloud dependency, no value in tfvars or the IM
-# bundle, stable across TF state loss.
-data "google_secret_manager_secret_version" "master_secret" {
-  secret  = var.master_secret_secret_id
-  project = var.project_id
-}
-
-locals {
-  master_secret_value = data.google_secret_manager_secret_version.master_secret.secret_data
-}
-
-resource "kubernetes_secret" "master_secret" {
-  metadata {
-    name      = "platforma-master-secret"
-    namespace = kubernetes_namespace.platforma.metadata[0].name
-  }
-
-  data = {
-    "master-secret" = local.master_secret_value
-  }
-
-  type = "Opaque"
-
-  # Surface short / non-base64 BYO master secrets at plan time. The Platforma
-  # backend base64-decodes this field and rejects anything < 32 raw bytes at
-  # pod startup; without this check the failure shows up ~15 min into a Helm
-  # install (after image pull + PVC bind) and gets atomic-rolled back, taking
-  # the pod's logs with it.
-  #
-  # We deliberately do NOT call base64decode() here — OpenTofu's
-  # base64decode requires the decoded result to be valid UTF-8, and random
-  # 32-byte master secrets almost never are. Instead we (a) check the value
-  # matches base64 alphabet + padding, then (b) compute decoded length
-  # arithmetically as floor(len*3/4) - padding_count.
-  lifecycle {
-    precondition {
-      condition = (
-        can(regex("^[A-Za-z0-9+/]*={0,2}$", local.master_secret_value))
-        && floor(length(local.master_secret_value) * 3 / 4)
-        -length(regexall("=", local.master_secret_value)) >= 32
-      )
-      error_message = <<-EOT
-        Platforma master secret must be base64-encoded with at least 32 raw bytes of payload after decoding.
-        The current value (from Secret Manager secret ${var.cluster_name}-platforma-master-secret) is too short or not valid base64.
-        To rotate, either:
-          - delete the Secret Manager secret so terraform regenerates it:
-              gcloud secrets delete ${var.cluster_name}-platforma-master-secret --project=${var.project_id}
-            (then re-run tofu apply), or
-          - replace it with a fresh value:
-              openssl rand -base64 32 | gcloud secrets versions add \
-                ${var.cluster_name}-platforma-master-secret --project=${var.project_id} --data-file=-
-      EOT
-    }
-  }
-}
-
-# =============================================================================
-# Auth: htpasswd-content secret (when user supplied bcrypted content) or
-# LDAP search-password secret (when ldap with search bind). The auto-gen
-# htpasswd path uses random_password.admin + Secret Manager (above); the
-# Helm chart creates its own htpasswd Secret from the credentials list.
-# =============================================================================
-
-resource "kubernetes_secret" "htpasswd_provided" {
-  count = local.auth_sources.local ? 1 : 0
-
-  metadata {
-    name      = "platforma-htpasswd-provided"
-    namespace = kubernetes_namespace.platforma.metadata[0].name
-  }
-
-  data = {
-    htpasswd = var.htpasswd_content
-  }
-
-  type = "Opaque"
-}
-
-resource "kubernetes_secret" "ldap_search_password" {
-  count = (local.auth_sources.ldap && var.ldap_search_password != "") ? 1 : 0
-
-  metadata {
-    name      = "platforma-ldap-search-password"
-    namespace = kubernetes_namespace.platforma.metadata[0].name
-  }
-
-  data = {
-    password = var.ldap_search_password
-  }
-
-  type = "Opaque"
-}
-
-# SSO client secret (Google requires one even for PKCE). The chart references it
-# via auth.sso.clientSecret.secretName.
-resource "kubernetes_secret" "sso_client_secret" {
-  count = (local.auth_sources.sso == "google" && var.google_client_secret != "") ? 1 : 0
-
-  metadata {
-    name      = "platforma-sso-client-secret"
-    namespace = kubernetes_namespace.platforma.metadata[0].name
-  }
-
-  data = {
-    "client-secret" = var.google_client_secret
-  }
-
-  type = "Opaque"
-}
-
-# License secret (chart expects an existing secret via license.secretName).
-resource "kubernetes_secret" "license" {
-  metadata {
-    name      = "platforma-license"
-    namespace = kubernetes_namespace.platforma.metadata[0].name
-  }
-
-  data = {
-    MI_LICENSE = var.license_key
-  }
-
-  type = "Opaque"
-}
-
-# Per-S3-library credential secrets (for cross-account / non-Workload-Identity access).
-resource "kubernetes_secret" "data_library" {
-  for_each = local.s3_libraries_with_creds
-
-  metadata {
-    name      = "platforma-datasource-${each.value.name}"
-    namespace = kubernetes_namespace.platforma.metadata[0].name
-  }
-
-  data = {
-    "access-key" = each.value.access_key
-    "secret-key" = each.value.secret_key
-  }
-
-  type = "Opaque"
 }
 
 # Platforma Helm release. Gated on var.deploy_platforma so users can stand up
@@ -428,7 +267,8 @@ resource "helm_release" "platforma" {
   repository = var.helm_chart_repository != "" ? var.helm_chart_repository : null
   chart      = var.helm_chart_repository != "" ? "platforma" : "${path.module}/../../../charts/platforma"
   version    = var.helm_chart_repository != "" && var.platforma_chart_version != "" ? var.platforma_chart_version : null
-  namespace  = kubernetes_namespace.platforma.metadata[0].name
+  # The namespace is created by install.sh (with the Secrets in it).
+  namespace = var.platforma_namespace
 
   # Cluster-specific values computed from Terraform state.
   values = [
@@ -446,7 +286,7 @@ resource "helm_release" "platforma" {
         storage = {
           database = {
             size         = "50Gi"
-            storageClass = "premium-rwo"
+            storageClass = kubernetes_storage_class.database_retain.metadata[0].name
           }
           workspace = {
             filestore = {
@@ -469,17 +309,17 @@ resource "helm_release" "platforma" {
         }
 
         auth = {
-          showUserList = var.show_user_list
-          providers    = local.auth_providers
+          showUserListTo = var.show_user_list ? "users" : "admins"
+          providers      = local.auth_providers
         }
 
         masterSecret = {
-          secretName = kubernetes_secret.master_secret.metadata[0].name
+          secretName = "platforma-master-secret"
           secretKey  = "master-secret"
         }
 
         license = {
-          secretName = kubernetes_secret.license.metadata[0].name
+          secretName = "platforma-license"
           secretKey  = "MI_LICENSE"
         }
 
@@ -490,11 +330,11 @@ resource "helm_release" "platforma" {
           }
         }
 
+        # Job pods get no Google identity: no Workload Identity annotation.
+        # The backend moves all data; jobs use only the workspace.
         jobServiceAccount = {
-          create = true
-          annotations = {
-            "iam.gke.io/gcp-service-account" = data.google_service_account.jobs.email
-          }
+          create      = true
+          annotations = {}
         }
 
         # Chart's built-in ingress disabled — we provision a GKE Gateway + HTTPRoute
@@ -590,6 +430,11 @@ resource "helm_release" "platforma" {
         }
 
         app = {
+          # Restarts the Backend pod when a Secret it reads changes (it reads
+          # them as environment variables at start). install.sh computes the
+          # value from Secret Manager version numbers, not from the values.
+          podAnnotations = var.secrets_checksum != "" ? { "platforma.bio/secrets-checksum" = var.secrets_checksum } : {}
+
           # Resource sizing mirrors AWS CloudFormation (cloudformation-eks-1-35.yaml
           # platforma-values.yaml block): 4 CPU / 16 GiB requested, 8 CPU / 32 GiB
           # limit. CPU limit > request lets platforma burst on bursty workflow
@@ -642,14 +487,11 @@ resource "helm_release" "platforma" {
           }
 
           # Pull block software images through the GAR quay.io mirror (the infra
-          # module's pull-through cache) instead of from quay.io directly. The
-          # --google-artifact-registry flag lets Google Batch job VMs docker-login
-          # to GAR with an SA token; it is a no-op on the GKE/Kueue path (kubelet
-          # pulls with the node SA) and harmless when Batch is disabled.
+          # module's pull-through cache) instead of from quay.io directly. Kubelet
+          # pulls with the node service account, so no registry login is necessary.
           extraArgs = concat(
             [
               "--default-docker-registry=${local.default_docker_registry}",
-              "--google-artifact-registry=${local.artifact_registry_login_host}",
             ],
             var.additional_extra_args,
           )
@@ -671,11 +513,7 @@ resource "helm_release" "platforma" {
     helm_release.kueue,
     kubectl_manifest.appwrapper_namespace,
     kubectl_manifest.appwrapper,
-    kubernetes_secret.license,
-    kubernetes_secret.htpasswd_provided,
-    kubernetes_secret.ldap_search_password,
-    kubernetes_secret.sso_client_secret,
-    kubernetes_secret.master_secret,
+    kubectl_manifest.appwrapper_deployment,
   ]
 
   lifecycle {
@@ -688,7 +526,7 @@ resource "helm_release" "platforma" {
         Leave auth_method unset and express the same configuration with the variables that combine:
           auth_method = "google" / "entra" / "oidc"  ->  sso_provider = that value
           auth_method = "ldap"                       ->  ldap_server already switches the source on
-          auth_method = "htpasswd" + htpasswd_content ->  enable_local_users = true
+          auth_method = "htpasswd" + htpasswd_provided ->  enable_local_users = true
       EOT
     }
     precondition {
@@ -705,13 +543,13 @@ resource "helm_release" "platforma" {
       EOT
     }
     precondition {
-      condition     = !var.enable_local_users || nonsensitive(var.htpasswd_content != "")
-      error_message = "enable_local_users is true but htpasswd_content is empty. The 'local' source advertises that file, so set htpasswd_content, or leave enable_local_users false and use the admin login."
+      condition     = !var.enable_local_users || var.htpasswd_provided
+      error_message = "enable_local_users is true but htpasswd_provided is false. The 'local' source advertises the Secret platforma-htpasswd-provided, so create it (install.sh does) and set htpasswd_provided, or leave enable_local_users false and use the admin login."
     }
     precondition {
-      condition     = nonsensitive(var.htpasswd_content == "") || var.enable_local_users || var.auth_method != ""
+      condition     = !var.htpasswd_provided || var.enable_local_users || var.auth_method != ""
       error_message = <<-EOT
-        htpasswd_content is set but no login source advertises it. auth_method is empty and
+        htpasswd_provided is set but no login source advertises it. auth_method is empty and
         enable_local_users is false, so those users would have no login at all after this apply.
         Add:
           enable_local_users = true
@@ -740,8 +578,8 @@ resource "helm_release" "platforma" {
       error_message = "google_client_id is required when the SSO source is 'google'."
     }
     precondition {
-      condition     = local.auth_sources.sso != "google" || var.google_client_secret != ""
-      error_message = "google_client_secret is required when the SSO source is 'google'."
+      condition     = local.auth_sources.sso != "google" || var.google_client_secret_set
+      error_message = "The Google client secret is required when the SSO source is 'google': create the Secret platforma-sso-client-secret (install.sh does) and set google_client_secret_set."
     }
     precondition {
       condition     = local.auth_sources.sso != "entra" || (var.entra_tenant_id != "" && var.entra_client_id != "")

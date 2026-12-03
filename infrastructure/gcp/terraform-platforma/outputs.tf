@@ -14,17 +14,17 @@ output "default_username" {
 
 output "password_secret_console_url" {
   description = "Cloud Console URL to view the auto-generated admin password. Click → Secret Manager → 'View secret value'."
-  value       = "https://console.cloud.google.com/security/secret-manager/secret/${google_secret_manager_secret.admin_password.secret_id}/versions?project=${var.project_id}"
+  value       = "https://console.cloud.google.com/security/secret-manager/secret/${local.admin_password_secret_id}/versions?project=${var.project_id}"
 }
 
 output "password_retrieve_command" {
   description = "CLI command to fetch the admin password (alternative to the Console URL)."
-  value       = "gcloud secrets versions access latest --secret=${google_secret_manager_secret.admin_password.secret_id} --project=${var.project_id}"
+  value       = "gcloud secrets versions access latest --secret=${local.admin_password_secret_id} --project=${var.project_id}"
 }
 
 locals {
-  _password_console_url = "https://console.cloud.google.com/security/secret-manager/secret/${google_secret_manager_secret.admin_password.secret_id}/versions?project=${var.project_id}"
-  _password_cli_command = "gcloud secrets versions access latest --secret=${google_secret_manager_secret.admin_password.secret_id} --project=${var.project_id}"
+  _password_console_url = "https://console.cloud.google.com/security/secret-manager/secret/${local.admin_password_secret_id}/versions?project=${var.project_id}"
+  _password_cli_command = "gcloud secrets versions access latest --secret=${local.admin_password_secret_id} --project=${var.project_id}"
 
   _auth_step = trimspace(<<-EOT
     Log in with one of the advertised sources: ${join(", ", [for entry in local.auth_providers : entry.name])}.

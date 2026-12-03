@@ -1,12 +1,28 @@
 # =============================================================================
 # Watch Config ConfigMap
 # =============================================================================
-# Defines how Platforma watches Kubernetes resources for job status.
-# Uses expr expressions to evaluate resource status from unstructured objects.
-# Label selectors use << .Parameter >> Go template delimiters.
+# The job watch of the backend:
+#   identity - the labels that make an object part of one job attempt;
+#   sources  - the resource types one job makes: the AppWrapper (the backend
+#              creates it) and the pod;
+#   rules    - the analyzer: the first rule whose "when" is true gives the
+#              verdict {status, kind, exitCode, message, details}.
+# The backend has no AppWrapper, pod or label knowledge of its own: it is all
+# here and in the job template.
 #
-# Watches AppWrappers — Kueue manages lifecycle via AppWrapper CRD.
+# THE ORDER OF EVENTS IS NOT GUARANTEED. The AppWrapper and the pod come on two
+# watch connections. In the cluster the pod ends first, then the AppWrapper
+# fails or succeeds; the backend can get them in the other order. confirmWith
+# (a direct read of the pod) and holdFor on the AppWrapper rules give the pod
+# verdict priority.
+#
+# jobs.watch.podSource.enabled=false is the escape hatch: no pod source, only
+# AppWrapper rules, as the watch before the pod source. GPU jobs then keep the schedule
+# timeout through AppWrapper-only rules, with one gap: an admitted GPU job with
+# no GPU node is detected only when the warmup period ends, and a GPU image
+# pull failure is reported as notScheduled.
 # =============================================================================
+{{- $podSource := include "platforma.jobWatch.podSourceEnabled" . }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,75 +32,273 @@ metadata:
     {{- include "platforma.labels" . | nindent 4 }}
 data:
   watch-config.yaml: |
-    gvr:
-      group: "workload.codeflare.dev"
-      version: "v1beta2"
-      resource: "appwrappers"
-    labelSelector:
-      platforma.bio/job-id: "<< .JobID >>"
-    statusExpressions:
-      isRunning:   "resource?.status?.phase == 'Running'"
-      isFailed:    "resource?.status?.phase == 'Failed'"
-      isCompleted: "resource?.status?.phase == 'Succeeded'"
-      # Returns the {message, details} contract consumed by the backend
-      # (see FailureDetail in util/k8s/watch_config.go): `message` is the
-      # human-readable guidance shown to the user first, `details` is the raw
-      # diagnostic state. All failure-kind detection and all user-facing text
-      # live here — derived purely from the watched AppWrapper, never from pods.
-      #
-      # OOM vs infrastructure problem is told apart by whether the pods were
-      # ever observed Ready. A container the kernel OOM-kills mid-run leaves
-      # PodsReady=True (the workload started) then Unhealthy/FailedComponent. A
-      # workload killed before it ever became Ready (PodsReady never True) is an
-      # infrastructure problem, not OOM — and is indistinguishable from an
-      # "immediate kill", so we deliberately do NOT claim OOM there.
-      failureDetail: |
-        let conditions = resource?.status?.conditions;
-        let annotations = resource?.metadata?.annotations;
-
-        let lastCondition = last(conditions);
-        let warmupGracePeriodDuration = annotations?.["workload.codeflare.dev.appwrapper/warmupGracePeriodDuration"];
-        let hasWarmapGracePeriod = warmupGracePeriodDuration != nil && warmupGracePeriodDuration != "";
-
-        let podsWereReady = conditions != nil && any(conditions, {.type == "PodsReady" && .status == "True"});
-        let failedComponent = conditions != nil && any(conditions, {.type == "Unhealthy" && .status == "True" && .reason == "FailedComponent"});
-
-        if (lastCondition == nil) {
+    appearTimeout: 5m
+    identity:
+      run:
+        {{- include "platforma.jobIdentity.run" . | nindent 8 }}
+      attempt:
+        {{- include "platforma.jobIdentity.attempt" . | nindent 8 }}
+    sources:
+      - name: appwrapper
+        gvr: { group: workload.codeflare.dev, version: v1beta2, resource: appwrappers }
+        ownedByPlatforma: true
+        resource:
+          status: "resource?.status"
+    {{- if $podSource }}
+      - name: pod
+        gvr: { group: "", version: v1, resource: pods }
+        resource:
+          # Main containers first: status[0] is the main container of a legacy
+          # pod whose container is named exec-<job name>.
+          status: |
+            concat(resource?.status?.containerStatuses ?? [], resource?.status?.initContainerStatuses ?? [])
+          name: ".name"
+          requireNamesInJobTemplate: [main]
+    {{- end }}
+    rules:
+    {{- if $podSource }}
+      # ---- schedule timer (GPU jobs only; Go starts it) -----------------------
+      - name: schedule-timeout-pod-unscheduled
+        when: |
+          timer == 'schedule' && source == 'pod' &&
+          resource?.metadata?.deletionTimestamp == nil &&
+          !any(resource?.status?.conditions ?? [], {.type == 'PodScheduled' && .status == 'True'})
+        final: true
+        verdict: |
           {
-            "message": "The workload state is unknown. See the workload logs for more details.",
-            "details": conditions
+            "status": "failed",
+            "kind": "notScheduled",
+            "message": "No node could provide the requested resources in time: the pod was not scheduled.",
+            "details": resource?.status?.conditions
           }
-        } else if (lastCondition.reason == "InsufficientPodsReady") {
-          let imagePullTimeoutSuffix = hasWarmapGracePeriod ? " within "+warmupGracePeriodDuration+" after pod scheduling." : ".";
-          // NOTE: the substring "node failed to pull software docker image" is a
-          // stable marker matched downstream by isImagePullFailure
-          // (controllers/runner/internal/drivers/k8s/image_pull_retry.go) to
-          // trigger the image-pull retry. Keep it verbatim.
+      # No pod now, and the AppWrapper is not running: the job waits for quota.
+      - name: schedule-timeout-no-pod
+        when: |
+          timer == 'schedule' && source == 'appwrapper' && !seen.pod &&
+          !(status?.phase in ['Running', 'Succeeded', 'Failed']) &&
+          !any(status?.conditions ?? [], {.type == 'PodsReady' && .status == 'True'})
+        final: true
+        verdict: |
           {
-            "message": "The workload failed to start.\n"+
-              "This is likely due to slow network on kubernetes node side: node failed to pull"+
-              " software docker image" + imagePullTimeoutSuffix,
-            "details": conditions
+            "status": "failed",
+            "kind": "notScheduled",
+            "message": "The cluster did not admit the workload in time: no quota or no node for the requested resources.",
+            "details": status?.conditions
           }
-        } else if (failedComponent && podsWereReady) {
+
+      # ---- pod: certain results -----------------------------------------------
+      # OOMKilled wins over the exit code, also over exit code 0: when a process
+      # of the container was killed for memory, the outputs are not trusted.
+      - name: pod-oom
+        when: |
+          source == 'pod' && any(status, {.state?.terminated?.reason == 'OOMKilled'})
+        final: true
+        verdict: |
+          let killed = findLast(status, {.state?.terminated?.reason == 'OOMKilled'});
           {
-            "message": "The command most likely ran out of memory and was killed by the system (OOM). "+
-              "This usually means the step needs more RAM than was available to process the input data. "+
+            "status": "failed",
+            "kind": "oom",
+            "exitCode": killed.state.terminated.exitCode,
+            "message": "The command ran out of memory and was killed by the system (OOM). " +
+              "This means the step needs more RAM than was available to process the input data. " +
               "Try increasing the memory limit for this analysis step, then run it again.",
-            "details": conditions
+            "details": status
           }
-        } else if (failedComponent && !podsWereReady) {
+      - name: pod-preempted
+        when: |
+          source == 'pod' &&
+          any(resource?.status?.conditions ?? [],
+              {.type == 'DisruptionTarget' && .status == 'True' && .reason == 'PreemptionByScheduler'})
+        final: true
+        verdict: |
           {
-            "message": "The workload was stopped before it ever became ready to run. "+
-              "This is most likely an infrastructure problem — for example the cluster could not place or start the container, "+
-              "or the pod was evicted or preempted — not a problem with your analysis or its memory settings. "+
+            "status": "failed",
+            "kind": "preempted",
+            "message": "The workload was preempted by a higher-priority workload before it finished. " +
+              "This is a scheduling event, not a problem with your analysis. " +
               "Please try running it again; if it keeps failing, contact your administrator.",
-            "details": conditions
+            "details": resource?.status
           }
-        } else {
-          // No special guidance: surface the raw conditions only.
+      - name: pod-evicted
+        when: |
+          source == 'pod' && (
+            resource?.status?.reason == 'Evicted' ||
+            any(resource?.status?.conditions ?? [], {.type == 'DisruptionTarget' && .status == 'True'})
+          )
+        final: true
+        verdict: |
+          let disruption = findLast(resource?.status?.conditions ?? [], {.type == 'DisruptionTarget' && .status == 'True'});
           {
-            "message": "",
-            "details": conditions
+            "status": "failed",
+            "kind": "evicted",
+            "message": "The workload was evicted from its cluster node before it finished" +
+              (disruption != nil ? " (" + disruption.reason + ")" : "") + ". " +
+              "This is an infrastructure event, not a problem with your analysis or its memory settings. " +
+              "Please try running it again; if it keeps failing, contact your administrator.",
+            "details": resource?.status
           }
-        }
+      - name: pod-init-failed
+        when: |
+          source == 'pod' && resource?.metadata?.deletionTimestamp == nil &&
+          any(resource?.status?.initContainerStatuses ?? [], {(.state?.terminated?.exitCode ?? 0) != 0})
+        final: true
+        verdict: |
+          let failed = findLast(resource.status.initContainerStatuses, {(.state?.terminated?.exitCode ?? 0) != 0});
+          {
+            "status": "failed",
+            "exitCode": failed.state.terminated.exitCode,
+            "message": "The workload failed to start: init container " + failed.name +
+              " exited with code " + string(failed.state.terminated.exitCode) + ".",
+            "details": resource?.status?.initContainerStatuses
+          }
+      # Zero and non-zero exit code. The backend applies allowExitCodes and
+      # skipExitCodeCheck. A pod that is being deleted (Kueue eviction,
+      # AppWrapper suspend, a plain delete) exits with 143 or 137 because it
+      # was stopped: that is not a result of the command, the AppWrapper rules
+      # decide. "?? status?.[0]" is for legacy pods whose container is named
+      # exec-<job name>; remove it when no such jobs remain.
+      - name: pod-main-exited
+        when: |
+          source == 'pod' &&
+          (main ?? status?.[0])?.state?.terminated != nil &&
+          ((main ?? status?.[0]).state.terminated.exitCode == 0 || resource?.metadata?.deletionTimestamp == nil)
+        final: true
+        verdict: |
+          let code = (main ?? status?.[0]).state.terminated.exitCode;
+          {
+            "status": code == 0 ? "succeeded" : "failed",
+            "exitCode": code,
+            "details": code == 0 ? nil : status
+          }
+
+      # ---- pod: not final -----------------------------------------------------
+      - name: pod-deleted-exited
+        when: "source == 'pod' && (main ?? status?.[0])?.state?.terminated != nil"
+        verdict: '{ "status": "pending" }'
+      # A pull can succeed after a backoff. wrapper-image-pull gives the final
+      # verdict when the warmup period ends.
+      - name: pod-image-pull-waiting
+        when: |
+          source == 'pod' &&
+          any(status, {.state?.waiting?.reason in ['ImagePullBackOff', 'ErrImagePull', 'InvalidImageName']})
+        verdict: '{ "status": "pending" }'
+      - name: pod-running
+        when: "source == 'pod' && (main ?? status?.[0])?.state?.running != nil"
+        verdict: '{ "status": "running" }'
+      - name: pod-pending
+        when: "source == 'pod'"
+        verdict: '{ "status": "pending" }'
+    {{- else }}
+      # ---- escape hatch: AppWrapper only --------------------------------------
+      # GPU job still waiting for quota when the schedule timer fires.
+      - name: hatch-schedule-timeout-not-admitted
+        when: |
+          timer == 'schedule' && source == 'appwrapper' &&
+          (status?.phase ?? '') in ['', 'Suspended', 'Pending', 'Resuming']
+        final: true
+        verdict: |
+          {
+            "status": "failed",
+            "kind": "notScheduled",
+            "message": "The cluster did not admit the workload in time: no quota or no node for the requested resources.",
+            "details": status?.conditions
+          }
+      # GPU job admitted, but its pods were not ready at the end of the warmup:
+      # most likely no GPU node came. An image pull failure of a GPU job also
+      # lands here.
+      - name: hatch-gpu-insufficient-pods-ready
+        when: |
+          source == 'appwrapper' && status?.phase == 'Failed' &&
+          last(status?.conditions ?? [])?.reason == 'InsufficientPodsReady' &&
+          any(flatten(map(resource?.spec?.components ?? [], {.template?.spec?.template?.spec?.containers ?? []})),
+              {.resources?.limits?.["nvidia.com/gpu"] != nil})
+        final: true
+        verdict: |
+          {
+            "status": "failed",
+            "kind": "notScheduled",
+            "message": "No node could provide the requested GPU in time: the workload was not ready when the warmup period ended.",
+            "details": status?.conditions
+          }
+    {{- end }}
+
+      # ---- appwrapper: lifecycle and inferred results -------------------------
+      - name: wrapper-image-pull
+        when: |
+          source == 'appwrapper' && status?.phase == 'Failed' &&
+          last(status?.conditions ?? [])?.reason == 'InsufficientPodsReady'
+        final: true
+        {{- if $podSource }}
+        confirmWith: [pod]
+        holdFor: 5s
+        {{- end }}
+        verdict: |
+          let grace = resource?.metadata?.annotations?.["workload.codeflare.dev.appwrapper/warmupGracePeriodDuration"];
+          {
+            "status": "failed",
+            "kind": "imagePull",
+            "message": "The workload failed to start.\n" +
+              "This is likely due to slow network on kubernetes node side: node failed to pull software docker image" +
+              (grace != nil && grace != "" ? " within " + grace + " after pod scheduling." : "."),
+            "details": status?.conditions
+          }
+      # Inference only: no kind. The pod rules give the certain result.
+      - name: wrapper-failed-after-ready
+        when: |
+          source == 'appwrapper' && status?.phase == 'Failed' &&
+          any(status?.conditions ?? [], {.type == 'PodsReady' && .status == 'True'}) &&
+          any(status?.conditions ?? [], {.type == 'Unhealthy' && .status == 'True' && .reason == 'FailedComponent'})
+        final: true
+        {{- if $podSource }}
+        confirmWith: [pod]
+        holdFor: 5s
+        verdict: |
+          {
+            "status": "failed",
+            "message": "The workload stopped after it started; the cluster gave no reason.",
+            "details": status?.conditions
+          }
+        {{- else }}
+        verdict: |
+          {
+            "status": "failed",
+            "message": "The command most likely ran out of memory and was killed by the system (OOM). " +
+              "This usually means the step needs more RAM than was available to process the input data. " +
+              "Try increasing the memory limit for this analysis step, then run it again.",
+            "details": status?.conditions
+          }
+        {{- end }}
+      - name: wrapper-failed
+        when: "source == 'appwrapper' && status?.phase == 'Failed'"
+        final: true
+        {{- if $podSource }}
+        confirmWith: [pod]
+        holdFor: 5s
+        {{- end }}
+        verdict: |
+          let ready = any(status?.conditions ?? [], {.type == 'PodsReady' && .status == 'True'});
+          {
+            "status": "failed",
+            "message": ready ? "" :
+              "The workload was stopped before it ever became ready to run. " +
+              "This is most likely an infrastructure problem, not a problem with your analysis. " +
+              "Please try running it again; if it keeps failing, contact your administrator.",
+            "details": status?.conditions
+          }
+      # No exit code here: the AppWrapper keeps the pod for its success TTL, so
+      # the read of confirmWith normally gives it. The completion marker is the
+      # fallback.
+      - name: wrapper-succeeded
+        when: "source == 'appwrapper' && status?.phase == 'Succeeded'"
+        final: true
+        {{- if $podSource }}
+        confirmWith: [pod]
+        holdFor: 5s
+        {{- end }}
+        verdict: '{ "status": "succeeded" }'
+      - name: wrapper-running
+        when: "source == 'appwrapper' && status?.phase == 'Running'"
+        verdict: '{ "status": "running" }'
+      - name: wrapper-pending
+        when: "source == 'appwrapper'"
+        verdict: '{ "status": "pending" }'

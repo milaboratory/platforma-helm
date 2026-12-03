@@ -79,7 +79,13 @@
     "auth": {
       "type": "object",
       "properties": {
+        "showUserListTo": {
+          "description": "Which client roles can get the list of users of the server: users, admins or nobody.",
+          "type": "string",
+          "enum": ["users", "admins", "nobody"]
+        },
         "showUserList": {
+          "description": "DEPRECATED: use showUserListTo. false hides the list from everybody, the same as showUserListTo: nobody.",
           "type": "boolean"
         },
         "providers": {
@@ -870,7 +876,8 @@
         },
         "imagePullMaxRetries": {
           "type": "integer",
-          "minimum": 0
+          "minimum": 0,
+          "description": "DEPRECATED: use jobs.maxInfraJobAttempts"
         },
         "gpuScheduleTimeout": {
           "type": "string",
@@ -880,6 +887,9 @@
           "type": "boolean"
         },
         "jobWrapperLegacy": {
+          "type": "boolean"
+        },
+        "instanceStats": {
           "type": "boolean"
         },
         "maxJobResources": {
@@ -1353,10 +1363,29 @@
     "jobs": {
       "type": "object",
       "properties": {
+        "watch": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "podSource": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        },
         "secretName": {
           "type": "string"
         },
         "maxJobAttempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxInfraJobAttempts": {
           "type": "integer",
           "minimum": 1
         },

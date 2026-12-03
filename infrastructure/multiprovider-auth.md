@@ -1,41 +1,28 @@
 # Multi-provider auth (auth.* provider scheme)
 
-The per-provider `auth.*` scheme declares one or more auth providers, each with an
-id and a type. **Supported types: `sso` (OIDC), `ldap` and `htpasswd`**, in any
-combination and any number — two OIDC providers plus a directory plus a local
-password file is a valid configuration. `saml` and `scim` are reserved but **not
-yet implemented**, and there is **no `token` provider type** — single-user token
-auth remains legacy and single-provider (`--auth-token`), and the legacy flags
-**cannot be combined** with the `auth.*` scheme.
+The `auth.*` scheme declares one or more auth providers, each with an id and a type.
 
-> **Adding or removing a provider invalidates every session.** The JWT signing key
-> is derived from the configured auth-method set, so everyone signs in again after
-> the change. Plan provider changes like a restart with forced re-login.
+| Type | Status |
+|---|---|
+| `sso` (OIDC), `ldap`, `htpasswd` | Supported, in any combination and number (for example two OIDC providers, a directory and a password file) |
+| `saml`, `scim` | Reserved, not implemented. See [Reserved namespaces](#reserved-namespaces). |
+| `token` | Does not exist. Single-user token auth stays legacy and single-provider (`--auth-token`). |
 
-These are backend startup flags. In Kubernetes the chart renders them from the
-`auth.providers` values list — see [Helm](#helm) below — which is the only way to
-get the htpasswd file, the OAuth client secret and the LDAP TLS material mounted
-at the paths the backend reads them from. Do not put secret literals in values.
+Rules:
 
-`auth.*` replaces the flat `--sso-idp-*` / `--auth-htpasswd` flags, which still
-work but log a deprecation warning at startup. To convert an existing OIDC install,
-start the backend with its current flags plus `--print-auth-config`: it prints the
-equivalent `auth.*` block and exits. The other legacy modes are a handful of flags
-each, so that command points at the mapping rather than generating one — htpasswd
-and LDAP are converted by hand from the sections below.
+- The legacy flags (`--sso-idp-*`, `--auth-htpasswd`, `--auth-ldap-*`, `--auth-token`) **cannot be combined** with `auth.*`. `--sso-idp-*` and `--auth-htpasswd` still work alone but log a deprecation warning at startup.
+- **Adding or removing a provider invalidates every session.** The JWT signing key is derived from the set of auth methods, so all users sign in again.
+- A master secret is required for `sso`, `ldap` and `htpasswd` (`--master-secret` / `--master-secret-file`, in Kubernetes `masterSecret.secretName`). Only single-user token auth derives one automatically.
+- In Kubernetes, configure providers through the chart's `auth.providers` list ([Helm](#helm)). It is the only way to get the htpasswd file, the OAuth client secret and the LDAP TLS material mounted where the backend reads them. Do not put secret literals in values.
+- Every provider-scoped flag is a map keyed by provider id. Repeat the flag, or put several pairs on one line: `--auth.provider-type google=sso local=htpasswd`.
+- To convert an OIDC install, start the backend with its current flags plus `--print-auth-config`. It prints the equivalent `auth.*` block and exits. Convert htpasswd and LDAP by hand with the sections below.
 
 ## Google OIDC
 
-Configure a Google Workspace SSO provider with the per-provider `auth.*` flags,
-optionally deriving roles from Google group membership.
-
 ### Prerequisites
 
-- An OAuth 2.0 **Web application** client in Google Cloud (Client ID + secret).
-  Register the desktop loopback redirect URIs (the app uses RFC 8252 loopback
-  ports).
-- For group-based roles: the Cloud Identity API enabled, and each role-mapped
-  group readable by the signing-in user.
+- An OAuth 2.0 **Web application** client in Google Cloud (client ID and secret). Register the desktop loopback redirect URIs (RFC 8252).
+- For group-based roles: the Cloud Identity API enabled, and each role-mapped group readable by the signing-in user.
 
 ### Final flags example
 
@@ -59,57 +46,39 @@ optionally deriving roles from Google group membership.
 --auth.google-group-fetch=google=true                    # Google's token has no groups claim
 --auth.role.group=google=admin=platforma-admins@example.com
 
---master-secret=<base64url-32-bytes>             # required for htpasswd/LDAP/SSO
+--master-secret=<base64url-32-bytes>
 ```
 
 ### Notes
 
-- **Identity.** `--auth.map.login=google=email` makes the login (the match
-  key, since `look-up-attr` defaults to `login`) the email — human-readable, and
-  shown as "Signed in as". It changes if the user is renamed; for rename-proof
-  identity drop that line to keep login = the OIDC `sub` (a stable numeric id),
-  and accept that "Signed in as" then shows the `sub`.
-- **Email is required for group roles.** Cloud Identity keys group membership on
-  the user's **email**, not the `sub`, so `--auth.map.email` must be set for
-  `auth.google-group-fetch` to resolve groups.
-- **Scope is auto-added.** Enabling `--auth.google-group-fetch` automatically
-  adds the required `https://www.googleapis.com/auth/cloud-identity.groups.readonly`
-  scope; you do not need to list it in `--auth.sso.scopes`.
-- **Group matching is exact.** `--auth.role.group` matches a group's full
-  email/name exactly (no regexp); repeat the flag for more groups/roles. For
-  Google this is the only form available — see the group-regex note below.
-- **Roles.** Only `admin` and `user` are assignable; rules only elevate, never
-  lower, the role. Tune Google API calls per provider with
-  `--auth.google-api-timeout google=<dur>` (default 5s) and
-  `--auth.google-api-retries google=<n>` (default 2, must be > 0).
-- **Refresh tokens.** Google returns a refresh token only when the auth request
-  carries `access_type=offline`, so set `--auth.sso.access-type=google=offline`
-  unless you want users re-prompted when the access token expires.
-- The `auth.*` scheme cannot be combined with the legacy `--sso-idp-*` /
-  `--auth-ldap-*` flags.
+- **Identity.** `--auth.map.login=google=email` makes the login (the match key, since `look-up-attr` defaults to `login`) the email. It is readable and shown as "Signed in as", but it changes when the user is renamed. For rename-proof identity, drop that line: login stays the OIDC `sub` (a stable numeric id), and "Signed in as" shows the `sub`.
+- **Email is required for group roles.** Cloud Identity keys group membership on the email, not the `sub`, so `auth.google-group-fetch` needs `--auth.map.email`.
+- **Scope is auto-added.** `--auth.google-group-fetch` adds `https://www.googleapis.com/auth/cloud-identity.groups.readonly`. Do not list it in `--auth.sso.scopes`.
+- **Group matching is exact.** `--auth.role.group` matches the full group email/name, no regexp. Repeat the flag for more groups or roles. Google supports only this form (see [Role rules](#role-rules)).
+- **Google API tuning:** `--auth.google-api-timeout google=<dur>` (default 5s) and `--auth.google-api-retries google=<n>` (default 2, must be > 0). Both are valid only with `--auth.google-group-fetch`.
+- **Refresh tokens.** Without `--auth.sso.access-type=google=offline`, users are prompted again when the access token expires.
 
 ### OIDC login parameters
 
-Beyond the connection settings, each `sso` provider takes the OIDC login knobs
-below. All are optional and keyed by provider id; every one has a legacy
-`--sso-idp-*` twin with identical semantics.
+All optional and keyed by provider id. Each has a legacy `--sso-idp-*` twin with the same semantics.
 
 | Flag                              | Default                               | Purpose |
 |-----------------------------------|---------------------------------------|---|
-| `--auth.sso.scopes`               | `openid profile email offline_access` | space-separated scope list; must contain `openid` |
-| `--auth.sso.client-secret-file`   | —                                     | read the client secret from a file instead of the flag; cannot be combined with `--auth.sso.client-secret` |
-| `--auth.sso.access-type`          | —                                     | `online` \| `offline`; Google needs `offline` for a refresh token |
+| `--auth.sso.scopes`               | `openid profile email offline_access` | space-separated scope list. Must contain `openid` |
+| `--auth.sso.client-secret-file`   | —                                     | read the client secret from a file. Cannot be combined with `--auth.sso.client-secret` |
+| `--auth.sso.access-type`          | —                                     | `online` \| `offline`. Google needs `offline` for a refresh token |
 | `--auth.sso.prompt`               | `login`                               | `none` \| `login` \| `consent` \| `select_account` |
-| `--auth.sso.redirect-port`        | `8765`                                | loopback callback port (RFC 8252); repeatable per provider, and every port must be registered at the IdP as `http://127.0.0.1:<port>/callback` |
-| `--auth.sso.user-id-claim`        | `sub`                                 | claim carrying the provider's stable subject, e.g. `oid` for Entra |
+| `--auth.sso.redirect-port`        | `8765`                                | loopback callback port (RFC 8252). Repeatable per provider. Register every port at the IdP as `http://127.0.0.1:<port>/callback` |
+| `--auth.sso.user-id-claim`        | `sub`                                 | claim with the provider's stable subject, e.g. `oid` for Entra |
 | `--auth.sso.resource`             | —                                     | RFC 8707 `resource=` audience, for IdPs issuing JWT access tokens bound to an API |
 | `--auth.sso.subject-token-source` | `id_token`                            | `access_token` \| `id_token`, for cloud STS exchanges |
-| `--auth.sso.jwt-algorithm`        | `RS256`, `ES256`, `ES384`             | allowed signing algorithm; repeatable per provider |
+| `--auth.sso.jwt-algorithm`        | `RS256`, `ES256`, `ES384`             | allowed signing algorithm. Repeatable per provider |
+
+`--auth.title=<id>=<text>` and `--auth.description=<id>=<text>` set the label and text clients show for a login method. `--auth.map.full-name` maps a claim to the full name.
 
 ### Role rules
 
-Three rule forms assign a role at login, all keyed by provider id and all
-repeatable:
+All keyed by provider id and repeatable. Only `admin` and `user` are assignable. Rules only elevate a role, never lower it.
 
 ```
 --auth.role.attr-regex=<id>=<role>=<attr>=<regex>   # a user attribute value fully matches a regexp
@@ -118,24 +87,10 @@ repeatable:
 --auth.admin-user=<id>=<regex>                      # the login fully matches a regexp
 ```
 
-Every regexp is a **full match** — `admin[0-9]+` matches the group `admin42` but
-not `platforma-admin42-eu`. The full-match rule also covers `--auth.admin-user`.
-A literal login must escape its metacharacters: write `user\.name`, not `user.name`.
-
-The role rules match the login after the server resolves it, which is not always the
-string the user typed. For an `sso` provider, the login is the opaque `sub` by
-default. An email-shaped pattern does not match that value. The mismatch goes
-unreported.
-
-The global `--admin-user=<regexp>` still works. It applies to **every** declared
-provider.
-
-`--auth.role.group-regex` needs the login's whole group set, which means the
-provider's token must carry a groups claim (`--auth.map.groups`, plus whatever
-scope the IdP requires to emit it — e.g. `groups` for Okta). It is therefore
-**rejected at boot together with `--auth.google-group-fetch`**: the out-of-band
-Google lookup can only answer "is this user in *this named* group", so there is
-nothing for a regexp to run against. Use `--auth.role.group` for Google.
+- Every regexp is a **full match**, including `--auth.admin-user`. `admin[0-9]+` matches `admin42`, not `platforma-admin42-eu`. Escape metacharacters in a literal login: `user\.name`, not `user.name`.
+- Rules match the login the server resolved, not always what the user typed. For an `sso` provider the login is the opaque `sub` by default, so an email-shaped pattern silently does not match.
+- Rules apply per provider: a login is checked only against the rules of the provider that authenticated it. The global `--admin-user=<regexp>` still works and applies to **every** provider.
+- `--auth.role.group-regex` needs the full group set from a groups claim in the token (`--auth.map.groups`, plus the scope the IdP needs, e.g. `groups` for Okta). It is **rejected at boot together with `--auth.google-group-fetch`**: the Google lookup only answers "is the user in this named group". Use `--auth.role.group` for Google.
 
 ```
 # Okta: groups arrive in the token, so both group forms work
@@ -147,11 +102,7 @@ nothing for a regexp to run against. Use `--auth.role.group` for Google.
 
 ## htpasswd
 
-A local password-file provider — a self-contained login source that needs no
-external IdP. It authenticates a username/password against an Apache htpasswd
-file and provisions the backend user on that user's first login.
-
-Create the file with the standard `htpasswd` tool (bcrypt recommended):
+Authenticates username/password against an Apache htpasswd file and provisions the user on first login. No external IdP. Create the file with bcrypt:
 
 ```bash
 htpasswd -B -c /etc/platforma/htpasswd alice     # first user (-c creates the file)
@@ -166,30 +117,18 @@ htpasswd -B    /etc/platforma/htpasswd ops-bob    # add more
 # or by rule, e.g. every ops-* login is admin:
 --auth.role.attr-regex=local=admin=login=ops-.*
 
---master-secret=<base64url-32-bytes>             # required for htpasswd/LDAP/SSO
+--master-secret=<base64url-32-bytes>
 ```
 
-Notes:
-
-- **A master secret is required** for htpasswd (and LDAP/SSO); only single-user
-  token auth derives one automatically. Pass `--master-secret` /
-  `--master-secret-file` (in k8s, `masterSecret.secretName`).
-- The user's `login` is the htpasswd username; there are no claims to map.
-- Admin comes from `--auth.admin-user` (matched as a full-match regexp) or the
-  role rules (`--auth.role.*`).
+The login is the htpasswd username. There are no claims to map.
 
 ## LDAP
 
-A directory provider: it authenticates a username/password by binding against the
-LDAP server, and can read the user's attributes and group memberships from the
-same directory. This is the per-provider form of the legacy `--auth-ldap-*` flags,
-with the same two authentication modes.
+Authenticates by binding against the LDAP server. Search+bind can also read attributes and groups. Same two modes as the legacy `--auth-ldap-*` flags.
 
 ### Search+bind (recommended)
 
-A service account searches for the user's DN, then the backend binds as the user
-to check the password. Only this mode can read attributes and groups, because
-only it has an account able to query the directory.
+A service account searches for the user's DN, then the backend binds as the user to check the password. Only this mode can read attributes and groups.
 
 ```
 --auth.provider-id=corp
@@ -200,7 +139,7 @@ only it has an account able to query the directory.
 --auth.ldap.base-dn=corp=ou=users,dc=example,dc=com
 --auth.ldap.user-filter=corp=(uid=%u)              # '%u' is the login
 
-# user model — read from the directory entry found by the search
+# user model, read from the entry the search found
 --auth.map.email=corp=mail
 --auth.map.display-name=corp=displayName
 --auth.create-users=corp=true
@@ -213,14 +152,11 @@ only it has an account able to query the directory.
 --master-secret=<base64url-32-bytes>
 ```
 
-Add `--auth.ldap.search-rule=corp=<filter>|<baseDN>` (repeatable) for extra
-subtrees; it is tried after the `base-dn`/`user-filter` pair, in the order given.
+`--auth.ldap.search-rule=corp=<filter>|<baseDN>` (repeatable) adds subtrees. They are tried after the `base-dn`/`user-filter` pair, in order.
 
 ### Direct bind
 
-No service account: the login is substituted into a DN template and bound
-directly. Simpler, but the backend can only read the user's own entry, so
-`--auth.ldap.group-base-dn` is rejected in this mode.
+No service account. The login replaces `%u` in a DN template and the backend binds directly. It can read only the user's own entry, so `--auth.ldap.group-base-dn` is rejected in this mode. Cannot be combined with the search+bind flags.
 
 ```
 --auth.provider-id=corp
@@ -240,37 +176,16 @@ directly. Simpler, but the backend can only read the user's own entry, so
 
 ### Notes
 
-- **Attributes are read from the entry the search found.** Only the attributes
-  named by `auth.map.*` are requested; a multi-valued attribute contributes its
-  first value. `--auth.look-up-attr=corp=email` works once `email` is mapped, so a
-  directory user and an OIDC user with the same address resolve to one account.
-- **Groups come from two sources, unioned.** The user's own `memberOf` attribute
-  (standard in Active Directory, and in OpenLDAP with the memberof overlay), plus —
-  when `--auth.ldap.group-base-dn` is set — a reverse `member=<userDN>` search
-  under that base, which covers directories that do not maintain `memberOf`.
-- **Each group is matchable by DN or by cn.** A group reported as
-  `cn=platforma-admins,ou=groups,dc=example,dc=com` also matches the rule value
-  `platforma-admins`. Two groups sharing a cn in different subtrees therefore both
-  satisfy a cn rule — match on the full DN when that distinction matters.
-- **Groups are only fetched when a rule reads them.** With no `auth.role.group*`
-  rule and no `auth.map.groups`, no group lookup runs.
-- **Active Directory omits the primary group** from `memberOf` (usually
-  `Domain Users`). Do not build a rule on it.
-- **The `%u` placeholder** is the login, in both `auth.ldap.user-dn` and
-  `auth.ldap.user-filter`.
-- **`auth.map.login` is rejected for an LDAP provider.** The login must stay the
-  value `auth.ldap.user-filter` matches, because every token refresh re-resolves
-  it through that filter to confirm the user still exists in the directory — a
-  remapped login would find nothing and log the user out. To key users on their
-  email, make the filter match it (`--auth.ldap.user-filter=corp=(mail=%u)`) so
-  the email *is* the credential, or map it to `email` and set
-  `--auth.look-up-attr=corp=email`.
+- **Attributes** come from the entry the search found. Only attributes named by `auth.map.*` are requested. A multi-valued attribute gives its first value. `--auth.look-up-attr=corp=email` works once `email` is mapped, so a directory user and an OIDC user with the same address resolve to one account.
+- **Groups come from two sources, unioned:** the user's `memberOf` (Active Directory, OpenLDAP with the memberof overlay), and, when `--auth.ldap.group-base-dn` is set, a reverse `member=<userDN>` search under that base.
+- **Each group matches by DN or by cn.** `cn=platforma-admins,ou=groups,dc=example,dc=com` also matches `platforma-admins`. Two groups with the same cn in different subtrees both match a cn rule. Use the full DN when that matters.
+- **Groups are fetched only when a rule reads them** (an `auth.role.group*` rule or `auth.map.groups`).
+- **Active Directory omits the primary group** (usually `Domain Users`) from `memberOf`. Do not build a rule on it.
+- **`auth.map.login` is rejected for LDAP.** Every token refresh re-resolves the login through `auth.ldap.user-filter` to confirm the user still exists, so a remapped login would log the user out. To key users on email, match it in the filter (`--auth.ldap.user-filter=corp=(mail=%u)`), or map `email` and set `--auth.look-up-attr=corp=email`.
 
 ## Multiple providers (SSO + htpasswd)
 
-Declare each provider id once, then key every flag by that id. A common setup is
-an OIDC provider that provisions the workforce, plus an htpasswd file of local
-accounts as a fallback for when the IdP is unreachable.
+Declare each id once, then key every flag by it. Common setup: OIDC for the workforce plus an htpasswd fallback for when the IdP is down.
 
 ```
 # provider registry
@@ -294,22 +209,12 @@ accounts as a fallback for when the IdP is unreachable.
 --auth.htpasswd.file=local=/etc/platforma/htpasswd
 --auth.role.attr-regex=local=admin=login=ops-.*
 
---master-secret=<base64url-32-bytes>             # required (htpasswd + SSO)
+--master-secret=<base64url-32-bytes>
 ```
-
-Every provider-scoped flag is a map keyed by the provider id, so per-provider
-values may also be written on one line (`--auth.provider-type google=sso local=htpasswd`).
-Role rules (`--auth.role.*`, `--auth.admin-user`) apply per provider — a login is
-evaluated only against the rules of the provider that authenticated it.
-
-**Token auth is not expressible here.** The scheme has no `token` type, so an
-install needing single-user token auth must use `--auth-token` instead — and
-cannot also run an `auth.*` provider at the same time.
 
 ## Multiple providers of the same type
 
-Nothing is limited to one provider per type. Two OIDC providers are just two
-declared ids:
+Any type can appear several times. Two OIDC providers are two ids:
 
 ```
 --auth.provider-id=google
@@ -322,90 +227,55 @@ declared ids:
 --auth.sso.client-id=okta=<OKTA_CLIENT_ID>
 ```
 
-All OIDC providers share one session store and one session manager, which routes
-every session to the provider that issued it. That shared manager is also what
-backs per-user storage access, so a user's storage credentials come from whichever
-provider they signed in with.
+All OIDC providers share one session store and session manager, which routes each session to the provider that issued it. Per-user storage access uses the same manager, so a user's storage credentials come from the provider they signed in with.
 
 ### Federated storage with several OIDC providers
 
-A federated (per-user) data library exchanges the caller's OIDC token for cloud
-credentials. Sessions are indexed by the token's `sub` claim, which is unique only
-per issuer — so with more than one OIDC provider a `sub` alone no longer names one
-person. Each federated library therefore declares the provider its cloud trust is
-built on:
+A federated (per-user) data library exchanges the caller's OIDC token for cloud credentials. Sessions are indexed by `sub`, which is unique only per issuer. So each federated library names the provider its cloud trust is built on:
 
 ```
---data-library-gcs-federation-auth-provider=onco=logto
+--data-library-gcs-federation-auth-provider=refs=logto
 --data-library-s3-federation-auth-provider=archive=okta
 ```
 
-The named provider must be a declared `sso` provider. The backend refuses to start
-if a federated library names a provider that does not exist or is not `sso`, or if
-it names none while several `sso` providers are configured. With exactly one `sso`
-provider the binding is optional — there is nothing to disambiguate.
+- The provider must be a declared `sso` provider. The backend refuses to start if it does not exist, is not `sso`, or is missing while several `sso` providers exist. With exactly one `sso` provider the binding is optional.
+- At runtime the lookup is scoped to that provider. A user signed in through another provider has no session for the storage. An unbound lookup that matches sessions from several providers fails closed with an explicit error.
 
-At runtime the lookup is scoped to that provider, so a user signed in through a
-different one simply has no session for the storage rather than being handed the
-wrong provider's token. An unbound lookup that turns out to match sessions from
-several providers fails closed with an explicit error.
-
-Each federated library also declares *which* of that provider's tokens goes to the
-cloud STS endpoint, because only a JWT carrying a `sub` claim is accepted and which
-token that is depends on the IdP:
+Each federated library also names which token goes to the cloud STS endpoint (it accepts only a JWT with a `sub` claim). The setting is required for every federated library. A wrong choice shows up as a cloud provider error that names neither the library nor the flag.
 
 ```
---data-library-gcs-federation-auth-token=onco=access_token
+--data-library-gcs-federation-auth-token=refs=access_token
 --data-library-s3-federation-auth-token=archive=id_token
 ```
 
-An IdP issuing JWT access tokens bound to a resource audience uses `access_token`.
-Google issues an opaque access token, so a Google-backed library uses `id_token`.
-The setting is required for every federated library; a wrong choice is otherwise
-reported by the cloud provider in terms that name neither the library nor the flag.
-
-The same holds for `ldap` and `htpasswd`: declare as many ids as you need. Each
-login is evaluated only against the rules of the provider that authenticated it.
+| IdP | Token |
+|---|---|
+| Issues JWT access tokens bound to a resource audience | `access_token` |
+| Google (opaque access token) | `id_token` |
 
 ### Reading a library as the user without federation
 
-When the provider is Google, its access token is already a Google credential and
-can go to Cloud Storage directly — no pool, no provider, no attribute mapping:
+A Google access token is already a Google credential, so it can go to Cloud Storage directly (no pool, provider or attribute mapping):
 
 ```
---data-library-gcs-service-account=ssopoc=authenticated-user
---data-library-gcs-auth-provider=ssopoc=google
-```
-
-Cloud Storage then evaluates IAM for the plain `user:<email>` principal, so grants
-name the user rather than a federated principal set. The reserved
-`authenticated-user` service account selects the mode; it is not an identity, and
-it is refused for the primary store and the backup destination, whose writes have
-no signed-in user to act as. This mode and
-`--data-library-gcs-federation-audience` are mutually exclusive per library.
-
-The named provider must be Google (issuer `https://accounts.google.com`), request
-a Cloud Storage scope, and use `--auth.sso.access-type=<id>=offline`. All three are
-checked at boot. Scopes are granted at login, so after adding a storage scope every
-user must sign in again before the library works:
-
-```
+--data-library-gcs-service-account=demo=authenticated-user
+--data-library-gcs-auth-provider=demo=google
 --auth.sso.scopes=google=openid profile email https://www.googleapis.com/auth/devstorage.read_only
 ```
 
+- Cloud Storage evaluates IAM for the plain `user:<email>` principal. Grant access to users, not to a federated principal set.
+- `authenticated-user` is a reserved mode selector, not an identity. It is refused for the primary store and the backup destination (their writes have no signed-in user).
+- Mutually exclusive with `--data-library-gcs-federation-audience` per library.
+- Checked at boot: the provider is Google (issuer `https://accounts.google.com`), requests a Cloud Storage scope, and uses `--auth.sso.access-type=<id>=offline`.
+- Scopes are granted at login. After adding a storage scope, every user must sign in again.
+
 ### Downloads for per-user libraries
 
-A library read on behalf of the caller — federated or `authenticated-user` — cannot
-hand out presigned download URLs. A presigned URL is authorized by whoever signed
-it, so it carries the signer's identity, never the caller's; these storages hold no
-signing key by design. Browsing and importing work normally, and
-`Download.GetDownloadURL` fails with an explanation rather than returning a URL the
-cloud provider would reject.
+A library read on behalf of the caller (federated or `authenticated-user`) cannot issue presigned download URLs: a presigned URL carries the signer's identity, and these storages hold no signing key by design. Browsing and importing work. `Download.GetDownloadURL` fails with an explanation.
 
 ## Custom user attributes
 
-Declare an installation's extra user fields once, then let each provider fill them
-from its own claim:
+Declare extra user fields once, then map each provider's claim to them:
 
 ```
 --auth.extension-field=department
@@ -413,38 +283,19 @@ from its own claim:
 --auth.map-field=okta.department=departmentName
 ```
 
-A declared extension field may also serve as the match key
-(`--auth.look-up-attr=google=department`). A provider with
-`--auth.create-users=<id>=true` must map whatever attribute it matches on, or the
-backend refuses to boot: it could authenticate and resolve existing users but
-never provision new ones, and that is better surfaced at startup than per login.
-`login` is exempt — the driver always supplies it.
+An extension field can be the match key (`--auth.look-up-attr=google=department`). A provider with `--auth.create-users=<id>=true` must map the attribute it matches on, or the backend refuses to boot. `login` is exempt: the driver always supplies it.
 
 ## Helm
 
-The chart templates the whole `auth.*` namespace from `auth.providers`, a list
-of provider entries. Each entry carries a `name`, which is the provider id, and
-the chart rejects an entry without one or a name used twice.
+The chart renders the `auth.*` flags from `auth.providers` (backend 4.3.0+). Full field reference and defaults: the commented `auth.providers` example in [values.yaml](../charts/platforma/values.yaml).
 
-**The order of the list is the order users see.** Providers are advertised to
-clients in the order written, and a client opens its login form on the first
-one. Write the method most people should use first.
-
-The name lands verbatim in generated Kubernetes volume and Secret names, so it
-must be a lowercase RFC 1123 name — `[a-z0-9]` and `-`, no dots, no underscores,
-no capitals — of at most 40 characters; the values schema rejects anything else.
-Dots are excluded for a second reason:
-`auth.map-field` keys split at the first dot, so a dotted name would address a
-provider that was never declared.
-
-The list replaces the flat `auth.htpasswd` / `auth.ldap` / `auth.sso` values
-blocks, which render the legacy flags. The chart fails the render when
-`auth.providers` is combined with any of them, or with a raw
-`--auth.provider-id` in `app.extraArgs`, rather than letting the backend refuse
-to start later.
-
-Leaving `auth.providers` empty (the default) keeps the legacy blocks working
-exactly as before, so an existing release is unaffected until it opts in.
+| Rule | Detail |
+|---|---|
+| `name` | The provider id. Required and unique. Lowercase RFC 1123 (`[a-z0-9]` and `-`, no dots, underscores or capitals), at most 40 characters. It lands in generated volume and Secret names. Dots would also break `auth.map-field`, whose keys split at the first dot. |
+| Order | **The list order is the order users see.** Clients open the login form on the first provider. Put the main method first. |
+| Legacy blocks | The render fails when `auth.providers` is combined with `auth.htpasswd` / `auth.ldap` / `auth.sso`, with `--auth-token` or with a raw `--auth.provider-id` in `app.extraArgs`. |
+| Empty list (default) | The legacy blocks work as before. Existing releases are unaffected until they opt in. |
+| Secrets | Mounted under `/etc/platforma/secrets/auth/<name>/`, so providers of the same type never collide. `htpasswd.credentials` makes the chart generate the Secret. `htpasswd.secretName` uses an existing one. |
 
 ```yaml
 auth:
@@ -465,9 +316,8 @@ auth:
         email: email
         displayName: name
         groups: groups
-      # Match on email so a login adopts an existing record carrying that
-      # address. READ THE CAVEAT BELOW before setting this on an instance that
-      # already has users.
+      # Match on email so a login adopts an existing record with that address.
+      # READ THE CAVEAT BELOW before setting this on an instance with users.
       lookUpAttr: email
       trustUnverifiedEmail: true   # Entra sends no email_verified claim
       createUsers: true
@@ -482,15 +332,7 @@ auth:
       adminUsers: ["breakglass"]
 ```
 
-Each provider's secret material is mounted under
-`/etc/platforma/secrets/auth/<name>/`, so two providers of the same type never
-collide. `htpasswd.credentials` makes the chart generate the Secret;
-`htpasswd.secretName` points at an existing one.
-
-The one setting the chart cannot mount is the LDAP bind password, because
-`auth.ldap.bind-password` takes the secret as a flag value rather than a file.
-Set `ldap.bindPassword` for a non-production directory, or inject the flag's
-environment variable from a Secret whose value carries the provider id:
+The chart cannot mount the LDAP bind password: `auth.ldap.bind-password` takes the secret as a flag value, not a file. Set `ldap.bindPassword` for a non-production directory, or inject the flag's environment variable from a Secret:
 
 ```yaml
 app:
@@ -503,38 +345,15 @@ app:
 
 ### Caveat: `lookUpAttr: email` keeps the adopted record's login
 
-Matching on email is what lets a login claim an account it did not create — a
-user seeded by CSV provisioning, or one recorded under a provider that is no
-longer configured. Adoption deliberately **keeps that record's stored login**,
-so the provider's own `map.login` value is not written over it (otherwise the
-next provisioning run would miss the row and mint a duplicate).
+Matching on email lets a login claim an account it did not create: a user seeded by [CSV provisioning](#user-provisioning-csv), or one recorded under a provider that is no longer configured. Adoption **keeps the record's stored login** and does not write the provider's `map.login` over it (otherwise the next provisioning run would miss the row and create a duplicate).
 
-That matters when cutting over from the legacy `--sso-idp-*` flags, which always
-stored the login as the OIDC `sub` regardless of `--sso-idp-user-id-claim`. The
-first login under the new provider adopts the old record and inherits that
-`sub`, so the Desktop App shows an opaque string instead of an address. It
-resolves itself: adoption indexes the record by email, so the *next* login is a
-point lookup, `KeepStoredLogin` is false, and the stored login is refreshed to
-the mapped value.
+This matters when you cut over from the legacy `--sso-idp-*` flags, which always stored the login as the OIDC `sub` regardless of `--sso-idp-user-id-claim`. The first login under the new provider inherits that `sub`, and it stays: a record is never renamed. With `lookUpAttr: email`, the token is issued under the stored login, so the Desktop App keeps showing the opaque string.
 
-If you would rather not depend on that, leave `lookUpAttr` unset. The match key
-is then the login (`map.login`), which provisions a clean record straight away —
-at the cost of orphaning grants and projects owned by the old records. Note that
-`trustUnverifiedEmail` must be dropped in the same change: boot validation
-rejects it unless `lookUpAttr` is `email`.
-
-Full field reference and defaults: the commented `auth.providers` example in
-`values.yaml`.
+With `lookUpAttr` unset, the match key is `map.login`. When no record has that login, a verified email from the provider still reaches the old record, so its grants and projects are kept. The token is then issued under the mapped login, and the record gains it as another login, so the Desktop App shows the readable login. The record's stored login stays the `sub`. This needs an IdP that sends `email_verified: true`: `trustUnverifiedEmail` requires `lookUpAttr: email`, so with an IdP that sends no such claim (Entra ID) the email does not reach the old record. If you unset `lookUpAttr`, drop `trustUnverifiedEmail` in the same change: boot validation rejects it unless `lookUpAttr` is `email`.
 
 ## Cleaning up duplicate accounts
 
-Running several providers makes duplicates possible by construction: a
-misconfiguration, or an identity that could not be matched, gives one person two
-accounts. The spare is not harmless — it shows up in the sharing user picker, and
-the projects in its root keep taking part in deduplication.
-
-`pl-cli admin delete-user` removes one. It requires an explicit decision about the
-projects when the account owns any, since neither default is safe to assume:
+Several providers make duplicates possible: a misconfiguration or an unmatched identity gives one person two accounts. The spare shows up in the sharing user picker, and the projects in its root keep taking part in deduplication. Remove it with `pl-cli admin delete-user`. When the account owns projects, you must choose what happens to them:
 
 ```bash
 # Re-home every project to the account being kept, then delete the duplicate.
@@ -550,95 +369,59 @@ npx @platforma-sdk/pl-cli@latest admin delete-user <DUPLICATE_LOGIN> \
   --delete-projects
 ```
 
-Notes:
-
-- `--move-projects-to` re-attaches the same project resources instead of copying
-  them, so nothing is duplicated; a name the target already uses is suffixed rather
-  than overwritten.
-- The command prompts with the affected project list before acting. `--force` skips
-  the prompt for scripted runs.
-- Deletion is irreversible and takes the account's grants, identity-index entries
-  (its login, its email and any alternative of either) and root resource with it. It
-  also **frees those values** — the next sign-in under any of them creates a clean
-  account rather than reviving the deleted one, which is what makes a duplicate
-  resolvable once the provider config is fixed.
-- Admin or controller credentials are required, and the credentials' own account
-  cannot be the target.
+- `--move-projects-to` re-attaches the same project resources, no copy. A name the target already uses gets a suffix.
+- The command lists the affected projects and asks for confirmation. `--force` skips the prompt.
+- Deletion is irreversible. It removes the account's grants, identity-index entries (login, email and any alternative of either) and root resource. It also **frees those values**: the next sign-in under any of them creates a clean account. This is what resolves a duplicate once the provider config is fixed.
+- Needs admin or controller credentials. The credentials' own account cannot be the target.
 
 ## Reserved namespaces
 
-`auth.saml.*` and `auth.scim.token` are registered so the flag namespace is fixed
-now and configuration written against it will not need rewriting when the drivers
-land. They parse today but nothing reads them, and a provider declared with either
-type is rejected at boot with what it is waiting on: SAML has no driver yet, and
-SCIM is inbound provisioning rather than a login method, deferred together with the
-backend group store. Both are hidden from `--help`; pass `--show-hidden` to list
-them.
+`auth.saml.*` and `auth.scim.token` are registered so configuration written now will not need rewriting when the drivers land. They parse, but nothing reads them. A provider of either type is rejected at boot with what it waits on: SAML has no driver yet, and SCIM (inbound provisioning, not a login method) is deferred with the backend group store. Both are hidden from `--help`. Use `--show-hidden` to list them.
 
 ## User provisioning (CSV)
 
-`--user-provisioning` seeds user records before the server starts serving, so an
-IdP identity can land on an account the operator prepared instead of a fresh one.
-It runs at boot under either auth scheme.
+`--user-provisioning` seeds user records at boot, before the server serves, so an IdP identity can land on an account the operator prepared. Works with either auth scheme.
 
 ```
 --user-provisioning=file:///etc/platforma/users.csv    # or s3://, https://, gcs://
 --user-provisioning-match-attribute=login              # login (default) | email
 ```
 
-The CSV needs a header row; only the `login` and `email` columns are read (any
-other column is skipped with a warning):
+The CSV needs a header row. Only `login` and `email` are read. Other columns are skipped with a warning.
 
 ```csv
 login,email
 jsmith,jsmith@example.com
 ```
 
-`--user-provisioning-match-attribute` selects which column matches a row to an
-**existing** record: `login` also creates a record for a row that matches none,
-`email` requires every row to match one already. The run writes only the email —
-it never renames a login.
+| `--user-provisioning-match-attribute` | Row that matches an existing record | Row that matches none |
+|---|---|---|
+| `login` | email is written | a record is created |
+| `email` | email is written | error: every row must match |
+
+The run writes only the email. It never renames a login. With `login` matching, a row whose login matches no record but whose email belongs to one adds the row's login to that record as another login.
 
 ### How a provisioned record is claimed at login
 
-- **Provider looks up by email** (`--auth.look-up-attr=<id>=email`): the first login
-  carrying that email adopts the record. The seeded login is kept — the provider's
-  own login value is not written over it, so the next provisioning run still matches
-  the row — while every other mapped attribute is refreshed as usual. Adoption also
-  reaches an account recorded under a provider that is no longer configured (an LDAP
-  account after an SSO cutover), which no index lookup can find. It is a one-time
-  scan: adoption indexes the record for the provider, so later logins are point
-  lookups.
-- **Provider looks up by login** (the default): the record is claimed only when the
-  provider's mapped login equals the seeded login.
+- **Provider looks up by email** (`--auth.look-up-attr=<id>=email`): the first login with that email adopts the record. The seeded login is kept (so the next provisioning run still matches). Other mapped attributes are refreshed. Adoption also reaches an account recorded under a provider that is no longer configured (for example an LDAP account after an SSO cutover). Each lookup is a point lookup on the identity index.
+- **Provider looks up by login** (default): the record is claimed when the mapped login equals the seeded login. When no record has that login, a verified email from the provider also reaches the record, and the seeded login is kept the same way.
 
-**Emails must be unique across records.** Two records sharing one email is an
-ambiguous identity: adoption is refused (an error is logged, and the login proceeds
-as an ordinary new/own identity rather than adopting either), and a later boot with
-`--user-provisioning-match-attribute=email` fails on `duplicate match value in store`.
+**Emails are unique across records.** The identity index refuses a second record with the same email. A login that matches one record while its verified email belongs to another record is refused with `login identity is claimed by another user record`. At boot, provisioning fails with `duplicate email "<email>" in provisioning file` when two rows carry one email, and with `provisioning row ... resolves to two user records` when a row's login and email belong to two different records.
 
-**The email must be verified.** Adoption requires the IdP to vouch for the email:
-an unverified address is a value the user asserted, and honouring it would let
-whoever asserts it take over the account carrying it. A login is never refused for
-this — it just proceeds under its own identity, with a warning logged.
+**The email must be verified.** An unverified address is user-asserted, and honouring it would let anyone who asserts it take over the account. A provider that looks users up by email refuses such a login. It does not adopt a record or create a new one, and the user sees `cannot sign you in: login method "<id>" identifies users by their email address, but your identity provider did not confirm that "<email>" belongs to you. Ask your administrator to check this login method's email_verified configuration`. A provider that looks users up by login signs the user in under that login and does not store the unverified email, unless its login is that same email address (for example `map.login: email`), which is refused too.
 
 | `email_verified` in the token | Adopts? |
 |---|---|
 | `true` | yes |
-| `false` | no — never, regardless of configuration |
+| `false` | no, never |
 | absent | no, unless `--auth.trust-unverified-email=<id>=true` |
 
-Only an `sso` provider is questioned this way. An `ldap` or `saml` provider's email
-comes from the directory or a signed assertion rather than a claim the user can set,
-so it identifies a record without the switch — which those providers reject.
+Only `sso` providers are checked. An `ldap` or `saml` email comes from the directory or a signed assertion, so it identifies a record without the switch, and those providers reject it.
 
-Absent counts as unverified because a provider that lets users pick an arbitrary
-email and sends no claim is exactly the dangerous case. For an IdP whose emails
-*are* authoritative but which sends no claim — Entra ID sends none — opt in:
+Absent counts as unverified because an IdP that lets users pick any email and sends no claim is the dangerous case. Enable the switch only when the IdP, not the user, controls the address. Entra ID sends no claim:
 
 ```
 --auth.trust-unverified-email=entra=true    # requires auth.look-up-attr=entra=email
 ```
 
-Turn it on only when the IdP, not the user, controls the address. Google Workspace
-sends `email_verified=true` and needs nothing.
+Google Workspace sends `email_verified=true` and needs nothing.

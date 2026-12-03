@@ -246,11 +246,11 @@ variable "data_libraries" {
     region            = optional(string, "")
     endpoint          = optional(string, "")
     external_endpoint = optional(string, "")
-    access_key        = optional(string, "")
-    secret_key        = optional(string, "")
+    # No keys: install.sh keeps them in Secret Manager and a Kubernetes Secret.
+    has_credentials = optional(bool, false)
   }))
   default     = []
-  description = "External read-only data libraries. The infra module uses the GCS entries to grant the platforma runtime SAs roles/storage.objectViewer on same-project buckets; the platforma module materialises K8s Secrets for S3 entries. Pass the same value to both modules."
+  description = "External read-only data libraries. The infra module uses the GCS entries to grant the platforma server SA roles/storage.objectViewer on same-project buckets. Pass the same value to both modules."
 }
 
 # -----------------------------------------------------------------------------
@@ -281,31 +281,6 @@ variable "dns_zone_project" {
   type        = string
   description = "GCP project hosting the Cloud DNS managed zone, if different from project_id. Empty = same as project_id."
   default     = ""
-}
-
-# -----------------------------------------------------------------------------
-# Optional IAM extensions
-# -----------------------------------------------------------------------------
-
-variable "enable_google_batch" {
-  type        = bool
-  description = <<-EOT
-    Grant the platforma-server GCP service account the IAM roles required to
-    submit and supervise Google Batch jobs from the Platforma server.
-
-    When true, the following roles are bound to the platforma-server SA:
-      roles/batch.jobsEditor       — create/list/cancel Batch jobs in the project
-      roles/batch.agentReporter    — Batch agent on the VMs reports state back
-      roles/batch.serviceAgent     — Batch service agent operations
-      roles/iam.serviceAccountUser — self-impersonation so Batch VMs can
-                                     run-as the platforma-server SA
-
-    Default false — the standard GKE-based deployment runs workflow jobs as
-    in-cluster pods via Kueue/AppWrapper and does not need the Batch API.
-    Set to true only for developer/preview installs that exercise the Google
-    Batch runner backend.
-  EOT
-  default     = false
 }
 
 variable "gpu_l4_pools" {

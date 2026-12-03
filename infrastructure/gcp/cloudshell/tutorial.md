@@ -2,211 +2,189 @@
 
 <walkthrough-disable-features toc/>
 
-This walkthrough deploys [Platforma](https://platforma.bio) on Google Cloud using
-**Infrastructure Manager** (Google's managed Terraform service). The installer
-provisions everything needed to run Platforma in production:
+This walkthrough deploys [Platforma](https://platforma.bio) on Google Cloud with
+**Infrastructure Manager** (Google's managed Terraform). The installer creates:
 
-- A GKE Standard cluster with auto-scaling node pools (system + UI + batch)
-- Filestore (SSD) for shared workspace storage
-- Google Cloud Storage bucket for primary results
+- A GKE Standard cluster with auto-scaling node pools (system, Platforma, UI, batch, GPU)
+- Filestore (SSD) for the shared workspace
+- A Cloud Storage bucket for primary results
 - Workload Identity for keyless GCP API access
-- Kueue + AppWrapper for batch job scheduling
+- Kueue + AppWrapper for batch scheduling
 - HTTPS ingress (Cloud DNS + Certificate Manager + Gateway API)
-- The Platforma Helm release itself
+- The Platforma Helm release
 
-End to end takes **~20-25 minutes**. You only need to fill in a handful of
-values; this tutorial guides you through them.
+It takes **~20-25 minutes**.
 
 ## Prerequisites
 
-Before starting, make sure you have:
-
 * **A GCP project** with billing enabled. <walkthrough-project-setup billing="true"/>
-* **A Cloud DNS managed zone** for the domain you want to use
-  (e.g. `platforma.example.com`). If you don't have one yet, see
-  [domain-guide.md](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/domain-guide.md).
-* **A Platforma license key** (`E-…` string) from MiLaboratories.
-* **Owner role** on the project (the installer creates a service account
-  and grants it permissions on your behalf).
+* **A Cloud DNS managed zone** for your domain (e.g. `platforma.example.com`).
+  See [domain-guide.md](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/domain-guide.md).
+* **A Platforma license key** (`E-…`).
+* **Owner role** on the project, or the
+  [operator role set](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/permissions.md).
+  The installer creates a deployer service account and grants it Owner.
+  The operator role set includes `roles/config.admin` (Infra Manager Admin);
+  the installer checks it first, before it changes anything.
 
 ## Step 1 — Pick your project
-
-Confirm Cloud Shell is pointing at the right project. Run:
 
 ```bash
 gcloud config set project <walkthrough-project-id/>
 ```
 
-You can verify with:
+Check it:
 
 ```bash
 gcloud config get-value project
 gcloud beta billing projects describe $(gcloud config get-value project) --format='value(billingEnabled)'
 ```
 
-The second command should print `True`. If it prints `False`, link a billing
-account in the Console before continuing.
+The second command must print `True`. If it prints `False`, link a billing
+account in the Console first.
 
 ## Step 2 — Confirm your domain + Cloud DNS zone
-
-The installer needs the FQDN where Platforma will live and the name of the
-Cloud DNS zone that controls it. List your zones:
 
 ```bash
 gcloud dns managed-zones list --format="table(name, dnsName)"
 ```
 
-You should see your zone listed. Note both the **zone name** (left column)
-and the **DNS name** (right column, with a trailing dot).
-
-For example, if you see:
+Note the **zone name** (left) and the **DNS name** (right). Example:
 
 ```
 NAME              DNS_NAME
 mycompany-bio     mycompany.bio.
 ```
 
-…then you can run Platforma at any subdomain ending in `mycompany.bio`,
-for example `platforma.mycompany.bio`. You'll provide both pieces in the
-next step.
+Here Platforma can run at any subdomain of `mycompany.bio`, e.g.
+`platforma.mycompany.bio`. The installer asks for both values.
 
 ## About deployment sizes
 
-Pick a size that matches your team's parallelism needs. All sizes share the
-same **per-job cap of 62 vCPU / 500 GiB RAM** — the preset only controls
-how many such jobs can run **in parallel**.
+The size sets the largest single job, the total batch capacity and the GCP
+quotas the installer requests.
 
-| Preset | Parallel jobs | UI nodes max | Filestore (GiB) |
-|---|---:|---:|---:|
-| `small`  |  4 |  4 | 1024 |
-| `medium` |  8 |  8 | 2048 |
-| `large`  | 16 | 16 | 4096 |
-| `xlarge` | 32 | 16 | 8192 |
+| Size | Largest job | Batch vCPU / memory (GiB) | UI nodes max | Filestore (GiB) |
+|---|---|---:|---:|---:|
+| `small`  | 62 vCPU / 484 GiB  |  320 / 1645  |  4 | 1024 |
+| `medium` | 94 vCPU / 731 GiB  |  640 / 3290  |  8 | 2048 |
+| `large`  | 94 vCPU / 731 GiB  | 1280 / 6580  | 16 | 4096 |
+| `xlarge` | 126 vCPU / 824 GiB | 2560 / 13160 | 16 | 8192 |
 
-Larger sizes also request larger GCP quotas (CPUs, N2D CPUs, PD SSD,
-Instances, Filestore). The installer auto-submits these via the Cloud
-Quotas API on first run; small/medium typically auto-approve in seconds,
-xlarge often needs human review (24–72 h). If your project already has
-user-managed quota preferences, the installer detects them and warns if
-their current values are below what your chosen size needs.
+The installer requests the quotas through the Cloud Quotas API. `small` and
+`medium` usually auto-approve in seconds. `xlarge` often needs Google review
+(24-72 h). If your project already has user-managed quota preferences, the
+installer skips them and warns when one is below what the size needs.
 
 ## Optional — GPU pools
 
-To run GPU workloads (L4 + RTX PRO 6000 node pools), set `ENABLE_GPU=true`
-before running the installer:
+GPU node pools (L4 + RTX PRO 6000) are **on by default**. The installer finds
+the zones that offer each GPU shape and requests the GPU quotas. A GPU type
+whose quota is still too low is skipped for this run. Re-run the installer after
+Google approves the quota.
+
+To install without GPU:
 
 ```bash
-export ENABLE_GPU=true
+export ENABLE_GPU=false
 ```
 
-This is opt-in because GPU quotas (`NVIDIA L4 GPUs`, `NVIDIA RTX PRO 6000
-GPUs`) are not auto-submitted by the installer and must be requested
-manually in Cloud Quotas Console before the first install — see the
-[GPU Support section in the runbook](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/README.md#gpu-support-opt-in)
-for the full list of SKUs, regional quota names, and per-preset GPU
-capacity envelopes.
+Details: [GPU Support section in the runbook](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/README.md#gpu-support-opt-out).
 
 ## Step 3 — Run the installer
 
-The installer script collects the remaining inputs (deployment name, region,
-size, domain, license key, contact email) and submits the deployment to
+The installer asks for the remaining inputs and submits the deployment to
 Infrastructure Manager.
 
 <walkthrough-info-message>
-The installer prompts interactively. You can also pre-fill any prompt by
-exporting the corresponding environment variable before running the
-script — useful when re-running.
+The installer prompts interactively. To pre-fill a prompt, export the matching
+environment variable before you run the script. This is useful when you re-run it.
 </walkthrough-info-message>
 
 ```bash
 bash install.sh
 ```
 
-The script will:
+The script:
 
-1. Run pre-flight checks (billing, ADC, required APIs).
-2. Prompt for: deployment name, region, deployment size, domain, DNS zone,
-   contact email, demo library toggle, and license key.
-3. Create a service account `platforma-im-deployer@…` in your project and
-   grant it Owner.
-4. Submit the IM deployment using the Terraform source from this repo
-   checkout (the same files Cloud Shell just cloned).
-5. Poll the deployment until it reaches **ACTIVE** (~15-25 min).
-6. Print the connection details when done.
+1. Runs pre-flight checks (billing, ADC, required APIs, DNS delegation).
+2. Prompts for deployment name, region, size, domain, DNS zone, contact email,
+   demo library and license key.
+3. Creates the service account `platforma-im-deployer@…` and grants it Owner.
+4. Submits two IM deployments from this checkout: `<name>-infra` (cluster,
+   storage, network), then `<name>-platforma` (Kueue, Platforma, ingress).
+5. Waits until both are **ACTIVE** (~15-25 min).
+6. Prints the connection details.
 
 ### Monitoring + recovery
 
-The deployment takes **15-25 minutes**. Cloud Shell sessions disconnect
-after ~1 hour idle, and installing.sh's poll loop dies with the session.
-**That's fine — the deployment continues in the background**, and you
-can watch progress / errors from the Console:
+Cloud Shell disconnects after ~1 hour idle, and the `install.sh` wait loop
+stops with it. **The deployment continues in the background.** Watch it here:
 
-* **Infrastructure Manager** — deployment object, current state, revisions:
+* **Infrastructure Manager** (state, revisions):
   `https://console.cloud.google.com/infra-manager/deployments?project=YOUR_PROJECT`
-
-* **Cloud Build** — the underlying Terraform plan/apply runs that IM
-  triggers (best place to read TF errors when something fails):
+* **Cloud Build** (Terraform plan/apply logs, best place for errors):
   `https://console.cloud.google.com/cloud-build/builds?project=YOUR_PROJECT`
 
-Both URLs are also printed by `install.sh` right after it submits the
-deployment, so you can copy them from the terminal output.
+`install.sh` prints both URLs after it submits.
 
-If a deployment fails: the IM Console shows a red banner with the
-revision's error log. Common cases:
+If a deployment fails, the IM Console shows the revision's error log. Common
+cases:
 
-* **Quota exceeded** during cluster creation → wait for the quota request
-  email (small bumps auto-approve in seconds; xlarge needs human review).
-  Re-run `bash install.sh` once the quota lands.
-* **Cert validation pending** (not a failure — just slow): TLS cert
-  status takes 5-15 min after the load balancer is up. Visible in
-  Certificate Manager Console.
+* **Quota exceeded**: wait for the quota approval email, then re-run
+  `bash install.sh`.
+* **Cert validation pending** (slow, not a failure): the TLS certificate takes
+  5-15 min after the load balancer is up.
 
-Re-running `install.sh` is always safe — it detects the existing
-deployment and updates in place via a new IM revision.
+Re-running `install.sh` is safe. It updates the existing deployments with a new
+IM revision.
 
 ## Step 4 — Connect the Platforma Desktop App
 
-When the installer finishes it prints two things:
+When the installer finishes it prints:
 
-1. The command to retrieve the password of the admin login every deployment
-   carries, from Secret Manager.
+1. The command to read the admin password from Secret Manager.
 2. Your Platforma URL (e.g. `https://platforma.mycompany.bio`).
 
-The TLS certificate provisions a few minutes after the load balancer is up.
-You can confirm it's ready with:
+Check that the TLS certificate is ready (the name is `<deployment name>-cluster-cert`):
 
 ```bash
-gcloud certificate-manager certificates describe <walkthrough-spotlight-pointer cssSelector="dummy">YOUR-CLUSTER-cert</walkthrough-spotlight-pointer> --location=global
+gcloud certificate-manager certificates describe <walkthrough-spotlight-pointer cssSelector="dummy">YOUR-DEPLOYMENT-NAME-cluster-cert</walkthrough-spotlight-pointer> --location=global
 ```
 
-When the certificate state is `ACTIVE`:
+When the state is `ACTIVE`:
 
-1. Open the Platforma Desktop App on your machine.
+1. Open the Platforma Desktop App.
 2. Click **Add Connection** → **Remote Server**.
 3. Enter your Platforma URL.
-4. Pick the **Administrator** source and log in with username `platforma`
-   and the password from step 1 above. Any other login source you
-   configured during the install appears beside it.
+4. Pick the **Administrator** source and log in with username `platforma` and
+   the password from step 1. Other login sources you configured appear beside it.
 
-You should see your projects, run a workflow, and confirm the demo data
-library appears in the data sources list (if you enabled it).
+Next: [After installation](https://docs.platforma.bio/installation/kubernetes/after-installation).
 
 ## Updating an existing deployment
 
-To update a deployment with newer chart values, a different size, or to bump
-the IM bundle version, simply re-run the same script. It detects the existing
-deployment and updates in place via a new IM revision. Roll back via the
-**Revisions** tab in the IM Console if anything goes wrong.
+Re-run `bash install.sh` with the same inputs. It updates the deployments in
+place with a new IM revision. To roll back, check out the `platforma-helm` release you installed before (`git checkout <tag>`) and re-run `install.sh` with the same answers.
+
+After an update, use the `teardown.sh` of the same (new) version. An older
+`teardown.sh` deletes all data: the bucket, the Filestore workspace and the
+database disk.
 
 ## Tearing down
 
-To destroy the deployment and all infrastructure (note: the primary GCS
-bucket is **retained** for data safety; delete it manually if needed):
-
 ```bash
-DEPLOYMENT_NAME=platforma  # whatever you used
-gcloud infra-manager deployments delete "$DEPLOYMENT_NAME" --location=europe-west1 --quiet
+bash teardown.sh
 ```
+
+It deletes both IM deployments and the cluster. By default it **keeps the
+customer data**: the primary Cloud Storage bucket with its objects, the
+Filestore workspace (with the VPC network it is attached to) and the database
+disk. At the end it shows their names and the commands that delete them. To
+delete the data too, run `DELETE_ALL_DATA=true bash teardown.sh`. To keep the
+data you need `roles/config.admin` (the script checks it first). The Cloud
+DNS zone stays. Do not use a plain `gcloud infra-manager deployments delete`:
+it hangs on the retained volumes and deletes the Filestore workspace.
 
 ## <walkthrough-conclusion-trophy/> All done
 
@@ -215,5 +193,5 @@ You have a production-ready Platforma deployment on GCP.
 Next steps:
 
 * [GCP runbook](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/README.md) for full reference
-* [Power-user / advanced installation](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/advanced-installation.md) — same deployment via local `gcloud` + `tofu`
+* [Power-user / advanced installation](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/advanced-installation.md) — the same deployment with local `tofu`
 * [Permissions reference](https://github.com/milaboratory/platforma-helm/blob/main/infrastructure/gcp/permissions.md) for tightening the deployer service account

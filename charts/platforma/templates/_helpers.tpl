@@ -724,3 +724,50 @@ their own temporary files and leaves them on the small shared volume.
 -}}
 {{- toYaml (dict "enabled" $enabled "network" $network) -}}
 {{- end }}
+
+{{/*
+Identity labels of a job attempt. The job template
+and the watch config both include them, so the labels are defined in one place.
+The backend fills the << >> parts for each job.
+  run:     the run command, the same for all its attempts. The instance label is
+           fixed for a backend and filters its watches.
+  attempt: one attempt of the run command; it changes with each retry.
+*/}}
+{{- define "platforma.jobIdentity.run" -}}
+platforma.bio/instance-id: "<< .InstanceID >>"
+platforma.bio/resource-id: "<< .ResourceID >>"
+{{- end }}
+
+{{- define "platforma.jobIdentity.attempt" -}}
+platforma.bio/job-id: "<< .JobID >>"
+{{- end }}
+
+{{/*
+Labels of every object of a job: the AppWrapper, its Job and the pod.
+The identity labels, the optional block labels, and managed-by.
+*/}}
+{{- define "platforma.jobLabels" -}}
+{{ include "platforma.jobIdentity.run" . }}
+{{ include "platforma.jobIdentity.attempt" . }}
+<<- if .BlockRunID >>
+platforma.bio/block-run-id: "<< .BlockRunID >>"
+<<- end >>
+<<- if .BlockID >>
+platforma.bio/block-id: "<< .BlockID >>"
+<<- end >>
+<<- if .ProjectID >>
+platforma.bio/project-id: "<< .ProjectID >>"
+<<- end >>
+<<- if .UserID >>
+platforma.bio/user-id: "<< .UserID >>"
+<<- end >>
+app.kubernetes.io/managed-by: platforma
+{{- end }}
+
+{{/*
+The pod source of the job watch is on unless jobs.watch.podSource.enabled is
+false (the escape hatch: the watch then reads the AppWrapper only).
+*/}}
+{{- define "platforma.jobWatch.podSourceEnabled" -}}
+{{- if (dig "watch" "podSource" "enabled" true (.Values.jobs | default dict)) }}true{{- end }}
+{{- end }}

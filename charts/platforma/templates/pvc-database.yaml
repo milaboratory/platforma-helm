@@ -15,8 +15,16 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  {{- if .Values.storage.database.storageClass }}
-  storageClassName: {{ .Values.storage.database.storageClass | quote }}
+  {{- /* The storage class of a PVC cannot change after it is created. When the
+         PVC exists, keep its class, so that an upgrade with a new class value
+         does not fail. The new class applies only to a new PVC. */}}
+  {{- $storageClass := .Values.storage.database.storageClass }}
+  {{- $existing := lookup "v1" "PersistentVolumeClaim" .Release.Namespace (include "platforma.databasePvcName" .) }}
+  {{- if and $existing $existing.spec (hasKey $existing.spec "storageClassName") }}
+  {{- /* An existing PVC keeps its class, also an explicit "". */}}
+  storageClassName: {{ $existing.spec.storageClassName | quote }}
+  {{- else if $storageClass }}
+  storageClassName: {{ $storageClass | quote }}
   {{- end }}
   resources:
     requests:

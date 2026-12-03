@@ -391,6 +391,7 @@ locals {
       "alb.ingress.kubernetes.io/target-type"              = "ip"
       "alb.ingress.kubernetes.io/listen-ports"             = "[{\"HTTPS\":443}]"
       "alb.ingress.kubernetes.io/certificate-arn"          = local.acm_certificate_arn
+      "alb.ingress.kubernetes.io/ssl-policy"               = "ELBSecurityPolicy-TLS13-1-2-2021-06"
       "alb.ingress.kubernetes.io/backend-protocol-version" = "GRPC"
       "alb.ingress.kubernetes.io/healthcheck-path"         = "/grpc.health.v1.Health/Check"
       "alb.ingress.kubernetes.io/success-codes"            = "0"
@@ -475,6 +476,7 @@ resource "helm_release" "platforma" {
     kubernetes_namespace.platforma,
     helm_release.kueue,
     kubectl_manifest.appwrapper,
+    kubectl_manifest.appwrapper_deployment,
     helm_release.cluster_autoscaler,
     helm_release.external_dns,
     helm_release.alb_controller,

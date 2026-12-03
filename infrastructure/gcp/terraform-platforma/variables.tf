@@ -22,11 +22,6 @@ variable "resource_name_prefix" {
   default     = "platforma"
 }
 
-variable "master_secret_secret_id" {
-  type        = string
-  description = "Secret Manager secret name (not value) holding the Platforma master secret. Required — pre-stage the secret + at least one version before apply (install.sh does this automatically). The latest version is read at apply time via the Google provider; the value never travels through tfvars or the IM bundle. Secret Manager is the source of truth: re-applies are stable, and rotation is performed by adding a new version out-of-band."
-}
-
 variable "region" {
   type        = string
   description = "GCP region. Must match the infra module."
@@ -121,14 +116,14 @@ variable "kueue_version" {
 
 variable "appwrapper_version" {
   type        = string
-  description = "AppWrapper release tag (used in install.yaml URL). Bumping requires updating appwrapper_install_yaml_sha256 below."
-  default     = "v1.2.0"
+  description = "Release tag of the MiLaboratories AppWrapper build (github.com/milaboratory/appwrapper), used in the install.yaml URL. Bumping requires updating appwrapper_install_yaml_sha256 below."
+  default     = "v1.2.3-milab.1"
 }
 
 variable "appwrapper_install_yaml_sha256" {
   type        = string
-  description = "Expected SHA-256 of the AppWrapper install.yaml manifest pulled from the upstream release URL."
-  default     = "aabb84a8719248c1dfaa6516f194dce559043237657cc697823f61ebeeaf9024"
+  description = "Expected SHA-256 of the AppWrapper install.yaml manifest pulled from the release URL."
+  default     = "a20ffbf9e87de6ec54d807ed2855c4790ab09a820e647758771070995d4ba09f"
 
   validation {
     condition     = can(regex("^[a-f0-9]{64}$", var.appwrapper_install_yaml_sha256))
@@ -139,32 +134,32 @@ variable "appwrapper_install_yaml_sha256" {
 variable "appwrapper_image" {
   type        = string
   description = <<-EOT
-    Container image for the AppWrapper controller, substituted into the upstream
-    install.yaml. Defaults to our patched build of v1.2.0.
+    Container image for the AppWrapper controller, substituted into the release
+    install.yaml. Defaults to the MiLaboratories build v1.2.3-milab.1
+    (github.com/milaboratory/appwrapper): upstream v1.2.3 plus these fixes
+    (MILAB.md in that repository):
 
-    Upstream v1.2.0 fails a workload permanently when the controller reads back a
-    Job it has just created through an informer cache that has not caught up:
+    - Before the controller fails a workload with "MissingComponent: Only found
+      0 deployed components", it reads the components again from the API server.
+      Its cache can be older than a Job that it has just created. Upstream fails
+      the workload at once, which reaches users as a container exiting -1.
+    - maxConcurrentReconciles: more than one reconcile worker.
+    - A status patch carries the resourceVersion of the AppWrapper, so a
+      reconcile that read an old AppWrapper cannot write over a newer status.
+    - The admission and warmup grace periods start when the controller creates
+      the components, not before. A busy controller no longer uses up the grace
+      period and fails healthy jobs with InsufficientPodsReady.
 
-      MissingComponent: Only found 0 deployed components, but was expecting 1
-
-    The audit log shows jobs.create returning success ~100ms earlier, and in one
-    case a second create returning ALREADY EXISTS 245ms later, so the controller
-    cannot see its own write. Unlike the neighbouring FoundFailedPods branch,
-    which waits out a FailureGracePeriod, this path takes no grace period and no
-    retry, so a sub-second cache lag destroys a user job. It reaches users as a
-    container exiting -1. The failure does not depend on the environment, and it
-    is not fixed in v1.2.2 (that release is
-    dependency bumps and a CI matrix update; the code path is unchanged).
-
-    Pinned by digest as well as tag: the SHA-256 check above covers the upstream
-    YAML, not our registry, so a republished tag would otherwise swap the
+    Pinned by digest as well as tag: the SHA-256 check in helm.tf covers the
+    install.yaml, not the registry, so a republished tag would otherwise swap the
     controller out from under a restarted pod with no configuration change. The
     digest is the multi-arch image index, so platform selection still works.
+    containers.pl-open.science is the proxy of quay.io.
 
-    Set to "" to use the upstream image from install.yaml unmodified. Once
-    upstream ships a fix, drop this override and bump appwrapper_version instead.
+    Set to "" to use the image of the release install.yaml unmodified
+    (quay.io/milaboratories/pl-containers, by tag).
   EOT
-  default     = "public.ecr.aws/miresearch/pl-containers:appwrapper-v1.2.0-milab-6881@sha256:77fda74e30c6fd1bf8fb6c5c419ab9b92c82d9b8d32d9ca46fefb78338ede9a5"
+  default     = "containers.pl-open.science/milaboratories/pl-containers:appwrapper-v1.2.3-milab.1@sha256:17bd6b488f3455a926ae5925ffffebfb740e68785a08f3370ea4ea392152dd35"
 }
 
 variable "appwrapper_controller_memory_limit" {
@@ -343,11 +338,6 @@ variable "workspace_capacity_gb" {
 # Platforma application
 # -----------------------------------------------------------------------------
 
-variable "license_key" {
-  type        = string
-  description = "Platforma license key (MI_LICENSE)."
-  sensitive   = true
-}
 
 variable "platforma_chart_version" {
   type        = string
@@ -394,21 +384,29 @@ variable "auth_method" {
   }
 }
 
-variable "htpasswd_content" {
+# Secret values do not go through Terraform: install.sh keeps them in Secret
+# Manager and creates the Kubernetes Secrets (see app.tf). These flags only say
+# which optional Secrets exist.
+variable "secrets_checksum" {
   type        = string
-  description = "htpasswd file content. Empty = auto-generate a random password and store it in Secret Manager (testing only)."
+  description = "Checksum of the Secrets that the Backend reads (sha256 of their Secret Manager version numbers, computed by install.sh). A new value restarts the Backend pod. Empty = no annotation."
   default     = ""
-  sensitive   = true
+}
+
+variable "htpasswd_provided" {
+  type        = bool
+  description = "The Secret platforma-htpasswd-provided (key htpasswd) holds the htpasswd file of the local users."
+  default     = false
 }
 
 variable "show_user_list" {
   type        = bool
   description = <<-EOT
-    Allow clients to list the users known to the server (used by the
-    "pick a user" project-sharing affordance). Set to false on multitenant
-    instances so users of one tenant cannot enumerate users of another:
-    AuthAPI.ListUsers returns an empty list and the userListing capability
-    is not advertised.
+    Show the list of users of the server to all users (used by the
+    "pick a user" project-sharing affordance; other users type the
+    recipient's login). true - all users can get the list; false - only
+    administrators can get the list, so that on a multitenant instance users
+    of one tenant cannot see users of other tenants.
   EOT
   default     = true
 }
@@ -443,11 +441,10 @@ variable "ldap_search_user" {
   default     = ""
 }
 
-variable "ldap_search_password" {
-  type        = string
-  description = "Password for ldap_search_user."
-  default     = ""
-  sensitive   = true
+variable "ldap_search_password_set" {
+  type        = bool
+  description = "The Secret platforma-ldap-search-password (key password) holds the password of ldap_search_user."
+  default     = false
 }
 
 # --- Google Workspace SSO (sso_provider=google) ---
@@ -459,11 +456,10 @@ variable "google_client_id" {
 }
 
 # Google's token endpoint requires a client secret even for the PKCE flow.
-variable "google_client_secret" {
-  type        = string
-  description = "Google OAuth client secret (required when the SSO source is 'google')."
-  default     = ""
-  sensitive   = true
+variable "google_client_secret_set" {
+  type        = bool
+  description = "The Secret platforma-sso-client-secret (key client-secret) holds the Google OAuth client secret (required when the SSO source is 'google')."
+  default     = false
 }
 
 # --- Microsoft Entra ID SSO (sso_provider=entra) ---
@@ -541,7 +537,7 @@ variable "sso_provider" {
 
 variable "enable_local_users" {
   type        = bool
-  description = "Advertise the htpasswd_content users as the 'local' login source. Requires htpasswd_content."
+  description = "Advertise the users of the Secret platforma-htpasswd-provided as the 'local' login source. Requires htpasswd_provided."
   default     = false
 }
 
@@ -583,11 +579,12 @@ variable "data_libraries" {
     region            = optional(string, "")
     endpoint          = optional(string, "")
     external_endpoint = optional(string, "")
-    access_key        = optional(string, "")
-    secret_key        = optional(string, "")
+    # true: the Secret platforma-datasource-<name> (keys access-key,
+    # secret-key) holds the S3 keys. install.sh creates it.
+    has_credentials = optional(bool, false)
   }))
   default     = []
-  description = "External read-only data libraries. Same value as passed to the infra module — that module grants GCS IAM, this one materialises K8s Secrets for S3 entries with credentials and renders the chart's dataSources values."
+  description = "External read-only data libraries. The infra module grants GCS IAM for them; this one renders the chart's dataSources values. No keys here: an S3 entry with has_credentials reads them from a Secret."
 }
 
 # -----------------------------------------------------------------------------
@@ -596,7 +593,7 @@ variable "data_libraries" {
 
 variable "additional_extra_args" {
   type        = list(string)
-  description = "Additional command-line flags appended to the Platforma server's extraArgs, after the flags this module always sets (--default-docker-registry, --google-artifact-registry). Each element is one whole argument, e.g. \"--some-flag=value\"."
+  description = "Additional command-line flags appended to the Platforma server's extraArgs, after the flags this module always sets (--default-docker-registry). Each element is one whole argument, e.g. \"--some-flag=value\"."
   default     = []
 
   validation {

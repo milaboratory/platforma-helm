@@ -1,7 +1,6 @@
 # =============================================================================
 # Kueue Helm Values for AWS EKS
 # =============================================================================
-# Validated in experiment: 2026-02-05-status-propagation-appwrapper
 # Install:
 #   helm install kueue oci://registry.k8s.io/kueue/charts/kueue \
 #     --version 0.16.1 \
@@ -21,7 +20,7 @@ controllerManager:
 
 # -- Feature gates
 # AppWrapper: Required for job wrapping. Requires separate AppWrapper controller:
-#   kubectl apply --server-side -f https://github.com/project-codeflare/appwrapper/releases/download/v1.2.0/install.yaml
+#   kubectl apply --server-side -f https://github.com/milaboratory/appwrapper/releases/download/v1.2.3-milab.1/install.yaml
 # ProvisioningACC: Enables ProvisioningRequest-based admission checks.
 #   Prevents resource fragmentation by checking with the autoscaler whether pods
 #   can actually be scheduled before admitting workloads.

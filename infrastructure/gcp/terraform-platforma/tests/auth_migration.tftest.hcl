@@ -30,7 +30,8 @@ override_data {
   values = {
     documents = []
     manifests = {
-      "/api/v1/namespaces/appwrapper-system" = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+      "/api/v1/namespaces/appwrapper-system"                                                 = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+      "/apis/apps/v1/namespaces/appwrapper-system/deployments/appwrapper-controller-manager" = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: appwrapper-controller-manager\n  namespace: appwrapper-system\n"
     }
   }
 }
@@ -54,12 +55,6 @@ override_data {
   }
 }
 
-override_data {
-  target = data.google_secret_manager_secret_version.master_secret
-  values = {
-    secret_data = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
-  }
-}
 
 run "legacy_selector_refused_beside_sso_provider" {
   command = plan
@@ -67,11 +62,11 @@ run "legacy_selector_refused_beside_sso_provider" {
   variables {
     auth_method          = "google"
     google_client_id     = "legacy-combo-id"
-    google_client_secret = "legacy-combo-secret"
+    google_client_secret_set = true
     sso_provider         = "google"
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -88,7 +83,7 @@ run "legacy_selector_refused_beside_ldap_admin_users" {
     sso_provider       = "none"
     ldap_server        = "ldaps://ldap.example.com:636"
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = "svc-admin"
     local_admin_users  = ""
@@ -103,11 +98,11 @@ run "legacy_selector_beside_a_leftover_ldap_server_passes" {
   variables {
     auth_method          = "google"
     google_client_id     = "leftover-ldap-id"
-    google_client_secret = "leftover-ldap-secret"
+    google_client_secret_set = true
     sso_provider         = "none"
     ldap_server          = "ldaps://ldap.example.com:636"
     enable_local_users   = false
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -127,7 +122,7 @@ run "leftover_admin_user_flag_with_value_refused" {
     sso_provider          = "none"
     ldap_server           = ""
     enable_local_users    = false
-    htpasswd_content      = ""
+    htpasswd_provided      = false
     sso_admin_users       = ""
     ldap_admin_users      = ""
     local_admin_users     = ""
@@ -145,7 +140,7 @@ run "leftover_admin_user_flag_bare_refused" {
     sso_provider          = "none"
     ldap_server           = ""
     enable_local_users    = false
-    htpasswd_content      = ""
+    htpasswd_provided      = false
     sso_admin_users       = ""
     ldap_admin_users      = ""
     local_admin_users     = ""
@@ -163,7 +158,7 @@ run "an_unrelated_extra_arg_passes" {
     sso_provider          = "none"
     ldap_server           = ""
     enable_local_users    = false
-    htpasswd_content      = ""
+    htpasswd_provided      = false
     sso_admin_users       = ""
     ldap_admin_users      = ""
     local_admin_users     = ""
@@ -184,7 +179,7 @@ run "local_users_without_htpasswd_content_refused" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = true
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -201,7 +196,7 @@ run "local_users_with_htpasswd_content_passes" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = true
-    htpasswd_content   = "alice:$apr1$hash"
+    htpasswd_provided   = true
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -221,7 +216,7 @@ run "orphan_htpasswd_content_refused" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = "orphan:$apr1$hash"
+    htpasswd_provided   = true
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -236,11 +231,11 @@ run "htpasswd_content_ignored_by_a_legacy_selector_passes" {
   variables {
     auth_method          = "google"
     google_client_id     = "orphan-ok-id"
-    google_client_secret = "orphan-ok-secret"
+    google_client_secret_set = true
     sso_provider         = "none"
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = "orphan:$apr1$hash"
+    htpasswd_provided     = true
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -260,7 +255,7 @@ run "sso_admin_users_for_a_disabled_sso_source_refused" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = "alice@example.com"
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -277,7 +272,7 @@ run "ldap_admin_users_for_a_disabled_ldap_source_refused" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = "svc-admin"
     local_admin_users  = ""
@@ -294,7 +289,7 @@ run "local_admin_users_for_a_disabled_local_source_refused" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = "ops"

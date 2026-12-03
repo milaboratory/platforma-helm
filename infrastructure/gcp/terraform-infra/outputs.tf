@@ -89,11 +89,6 @@ output "server_service_account_email" {
   value       = google_service_account.server.email
 }
 
-output "jobs_service_account_email" {
-  description = "Email of the platforma-jobs GCP service account."
-  value       = google_service_account.jobs.email
-}
-
 # -----------------------------------------------------------------------------
 # Ingress (only meaningful when ingress_enabled = true)
 # -----------------------------------------------------------------------------

@@ -1,8 +1,9 @@
 # Cloud Shell tutorial — Platforma on GCP
 
-Tier-1 quickstart: opens in Google Cloud Shell, walks the user through a
-handful of inputs, submits an Infrastructure Manager deployment, polls it
-to completion. ~25 minutes end to end.
+Tier-1 quickstart. Opens in Google Cloud Shell, collects ~10 inputs, submits
+two Infrastructure Manager deployments (`<DEPLOYMENT_NAME>-infra`, then
+`<DEPLOYMENT_NAME>-platforma`) and waits for them. ~25 min. Reference for sizes,
+GPU, auth, updates and teardown: [GCP runbook](../README.md).
 
 ## Open in Cloud Shell
 
@@ -12,18 +13,19 @@ to completion. ~25 minutes end to end.
 
 | File | Purpose |
 |---|---|
-| [`tutorial.md`](tutorial.md) | Cloud Shell walkthrough rendered in the side panel |
-| [`install.sh`](install.sh) | Driver script — collects inputs, sets up SA, submits IM deployment, polls to completion |
-| [`teardown.sh`](teardown.sh) | Clean teardown — deletes the chart's retained PVCs first, then submits `gcloud infra-manager deployments delete`. Avoids the stuck-PV / 30-min-helm-timeout failure mode you get when running the raw `gcloud` command on a deployment that has the platforma chart installed. |
+| [`tutorial.md`](tutorial.md) | Cloud Shell walkthrough in the side panel |
+| [`install.sh`](install.sh) | Collects inputs, creates the deployer SA, keeps the secret values in Secret Manager, submits the infra deployment, creates the namespace and the Kubernetes Secrets with kubectl, submits the platforma deployment, waits for them. No secret value goes to Terraform. |
+| [`im-state.sh`](im-state.sh) | Helpers that `install.sh` sources: remove resources from the Terraform state of an IM deployment (lock, export, edit, import, unlock, with checks) |
+| [`teardown.sh`](teardown.sh) | Deletes the chart's retained PVCs, the platforma deployment, then the infra deployment. Keeps the primary bucket, the Filestore workspace (with its VPC network) and the database disk unless `DELETE_ALL_DATA=true` (or `--delete-all-data`) is set. A raw `gcloud infra-manager deployments delete` hangs ~30 min on PV finalizers. |
 
 ## Running outside Cloud Shell
 
-`install.sh` works anywhere with `gcloud` configured against the target
-project. Pre-fill any prompt by exporting the matching env var:
+`install.sh` runs anywhere with `gcloud` configured for the target project.
+Pre-fill any prompt with its env var:
 
 ```bash
 export PROJECT_ID=my-project
-export DEPLOYMENT_NAME=platforma
+export DEPLOYMENT_NAME=platforma     # max 17 chars
 export REGION=europe-west1
 export ZONE_SUFFIX=b
 export DEPLOYMENT_SIZE=small
@@ -35,71 +37,51 @@ export LICENSE_KEY=E-XXXXX...
 ./install.sh
 ```
 
-Auth prompts have matching env vars too — e.g. `AUTH_METHOD`, the `LDAP_*` /
-SSO client vars, and `ADMIN_USERS` to grant the admin role to logins matching
-a full-match regexp (semicolon-separated for multiple, e.g.
-`ADMIN_USERS='alice@example\.com;.*@admins\.example\.com'`; works with any auth
-method — for SSO the login is the email).
+Auth env vars: `SSO_PROVIDER` (+ `GOOGLE_*` / `ENTRA_*` / `OIDC_*`),
+`LDAP_SERVER` (+ `LDAP_*`), `ENABLE_LOCAL_USERS` + `HTPASSWD_FILE`, and the
+admin-role regexps `SSO_ADMIN_USERS`, `LDAP_ADMIN_USERS`, `LOCAL_ADMIN_USERS`
+(semicolon-separated full-match regexps, e.g.
+`SSO_ADMIN_USERS='alice@example\.com;.*@admins\.example\.com'`; for SSO the
+login is the email). `AUTH_METHOD` and `ADMIN_USERS` are refused. Full list:
+[runbook, Updates](../README.md#updates).
 
 ## Deployment size presets
 
-`var.deployment_size` (set via the `DEPLOYMENT_SIZE` prompt) controls node-pool
-maxes, Kueue batch queue quotas, Filestore default capacity, and the values
-the installer requests via `google_cloud_quotas_quota_preference`.
-
-All presets share the same per-job cap of **62 vCPU / 500 GiB RAM** — the
-preset only controls how many such jobs can run in parallel.
-
-| Preset | Parallel jobs | UI nodes max | Filestore (GiB) | CPUs (global) | N2D CPUs (region) | PD SSD GB (region) | Filestore Zonal GiB (region) | Instances (region) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `small`  |  4 |  4 | 1024 |  512 |  512 |  2048 | 1024 |  32 |
-| `medium` |  8 |  8 | 2048 | 1024 | 1024 |  4096 | 2048 |  48 |
-| `large`  | 16 | 16 | 4096 | 2048 | 2048 |  8192 | 4096 |  64 |
-| `xlarge` | 32 | 16 | 8192 | 4096 | 4096 | 16384 | 8192 | 128 |
-
-Source of truth: [`presets.tf`](../terraform/presets.tf). When changing
-preset values there, also update:
+Values per size: [runbook, Deployment sizes](../README.md#deployment-sizes).
+Source of truth: [`terraform-infra/presets.tf`](../terraform-infra/presets.tf)
+and [`terraform-platforma/presets.tf`](../terraform-platforma/presets.tf). When
+you change a preset, also update:
 
 - The lookup tables in [`install.sh`](install.sh) (`PRESET_CPUS_GLOBAL`,
-  `PRESET_N2D_CPUS`, `PRESET_PD_SSD_GB`, `PRESET_INSTANCES`,
-  `PRESET_FILESTORE_GB`) — used for the auto-detect / warn-if-too-low logic.
-- The user-facing copy of this table in `infrastructure/gcp/README.md`
-  (Phase 7 runbook).
+  `PRESET_N2D_CPUS`, `PRESET_N2_CPUS`, `PRESET_PD_SSD_GB`, `PRESET_INSTANCES`,
+  `PRESET_FILESTORE_GB`, `PRESET_GPU_L4`, `PRESET_GPU_RTX_PRO_6000`). They
+  drive the detect / warn-if-too-low logic.
+- The tables in [`../README.md`](../README.md) and [`tutorial.md`](tutorial.md).
 
 ### Quota collision handling
 
-If the user's project already has user-managed `QuotaPreference` records
-for any of the keys we'd request (created previously via Console, gcloud,
-or another stack), Cloud Quotas API rejects duplicate creates and exposes
-no DELETE method. `install.sh` handles this automatically:
+The Cloud Quotas API rejects duplicate `QuotaPreference` creates and has no
+DELETE. `install.sh`:
 
-1. Queries `gcloud beta quotas preferences list` at startup.
-2. For each match, adds the corresponding key to `skip_quota_requests`
-   (TF variable that opts out of specific quota_preference resources).
-3. Compares the existing `preferredValue` against the preset's required
-   value — emits a warning + asks for confirmation when below.
+1. Lists existing preferences (`gcloud beta quotas preferences list`).
+2. Adds each match to `skip_quota_requests`.
+3. Warns and asks for confirmation when an existing `preferredValue` is below
+   the preset.
 
 ## Versioning and updates
 
-There is no separate publishing step — the IM source bundle is assembled
-locally from the same git checkout `install.sh` runs from. The version a
-user gets is whatever ref their `git clone` resolved to.
+The IM bundle is assembled from the local checkout that runs `install.sh`.
+There is no separate publishing step.
 
 | Audience | Ref |
 |---|---|
-| Cloud Shell button (default) | `main` — always latest |
-| Pinned production | a chart release tag like `v3.3.10` — append `&cloudshell_git_branch=v3.3.10` to the URL |
-| Power user fork | their own branch |
+| Cloud Shell button (default) | `main`, always latest |
+| Pinned production | a chart release tag like `v3.3.10`: append `&cloudshell_git_branch=v3.3.10` to the URL |
+| Fork | your own branch |
 
-Chart release tags are pushed to `platforma-helm` automatically by the
-backend release pipeline whenever a new platforma version cuts (one tag
-per chart version, matching `charts/platforma/Chart.yaml: version`). The
-GCP Infrastructure Manager bundle ships under the same tag — no separate
-release cadence for it.
+The backend release pipeline pushes one chart release tag per chart version
+(`charts/platforma/Chart.yaml: version`). The GCP bundle ships under the same
+tag.
 
-### Updating an existing deployment
-
-User re-opens Cloud Shell (which re-clones HEAD of the configured ref),
-re-runs `install.sh`. The script detects the existing IM deployment and
-runs an update — IM creates a new revision against the new TF source.
-Roll back via the IM Console **Revisions** tab if needed.
+To update, re-open Cloud Shell (it re-clones the configured ref) and re-run
+`install.sh`. It creates new IM revisions. To roll back, check out the `platforma-helm` release you installed before (`git checkout <tag>`) and re-run `install.sh` with the same answers.

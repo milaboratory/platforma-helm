@@ -87,11 +87,19 @@ masterSecret:
 # Helm fails if neither is configured.
 
 auth:
-  # -- Allow clients to list the users known to the server (used by the
-  # "pick a user" project-sharing affordance). Set to false on multitenant
-  # instances so users of one tenant cannot enumerate users of another:
-  # AuthAPI.ListUsers then returns an empty list and the userListing capability
-  # is not advertised.
+  # -- Which client roles can get the list of users of the server.
+  # The Desktop App uses the list for the "pick a user" project-sharing affordance;
+  # a user who cannot get the list types the recipient's login instead.
+  #   users  - all users can get the list;
+  #   admins - only administrators can get the list. Use on multitenant instances,
+  #            so that users of one tenant cannot see users of other tenants;
+  #   nobody - nobody can get the list.
+  # Renders '--show-user-list-to'.
+  showUserListTo: users
+
+  # -- DEPRECATED: use auth.showUserListTo. 'false' still works and hides the
+  # list from everybody (the same as showUserListTo: nobody), whatever
+  # showUserListTo is set to.
   showUserList: true
 
   # -- Multi-provider authentication (backend >= 4.3.0): any number of providers
@@ -481,6 +489,13 @@ kueue:
   # -- Mode: dedicated (chart creates all resources) or shared (uses existing queues)
   mode: dedicated # dedicated | shared
 
+  # -- Read the CPU, RAM and job statistics of the instance from the Kueue ClusterQueues
+  # of the install. In shared mode they cover every install on these queues. This creates a
+  # ClusterRole and a ClusterRoleBinding to read (get) the two ClusterQueues. Set to false
+  # when the deployer may not create cluster-scoped RBAC; the statistics then come from the
+  # runner, without a total.
+  instanceStats: true
+
   # -- Maximum resources a single job can request
   # Jobs requesting more than this are rejected. Increase if you have large-memory nodes.
   # gpuMemory/gpuCpu/gpuRam are required when kueue.pools.gpu.enabled=true (chart fails to
@@ -500,10 +515,10 @@ kueue:
     #   gpuCpu: 20
     #   gpuRam: 60Gi
 
-  # -- Extra attempts for a job that fails because the node was too slow to pull its
-  # software image. A slow pull is transient, so a fresh pod may land on a node that
-  # already cached the image. When unset, the backend default (2) applies; 0 disables.
-  imagePullMaxRetries: 2
+  # -- DEPRECATED: use jobs.maxInfraJobAttempts. Extra attempts for a job whose software image
+  # could not be pulled in time; when set and jobs.maxInfraJobAttempts is not, the backend makes
+  # this many plus one infrastructure attempts per job.
+  # imagePullMaxRetries: 2
 
   # -- How long a job that needs a GPU may wait for a GPU node before the backend gives up on
   # it and reports 'GPU missed', which a block can handle by running the step without a GPU.
@@ -513,10 +528,11 @@ kueue:
   # Only applied when kueue.pools.gpu.enabled is true; a CPU job waits as before. 0 disables.
   gpuScheduleTimeout: 10m
 
-  # -- Enable OOM retries for K8s jobs.
+  # -- Enable OOM retries for K8s jobs of RunCommand v1/v2.
   # Off by default: an out-of-memory job fails immediately with its original error.
   # When enabled, an OOM-killed job is re-run with doubled memory, capped at
-  # maxJobResources.memory / maxJobResources.gpuMemory.
+  # maxJobResources.memory / maxJobResources.gpuMemory. A RunCommand v3 job is never re-run:
+  # its workflow decides, through its OOM fallback.
   oomRetry: false
 
   # -- Run job containers through the legacy job_script.sh shell entrypoint instead of the
@@ -724,10 +740,6 @@ app:
 
   # -- Additional command-line arguments
   extraArgs: []
-    # Examples:
-    # - "--runner-cpu=4"
-    # - "--runner-ram=16G"
-    # - "--network-mode=proxy"
 
   # -- Debug mode
   # The debug API (pprof, DB inspection) always runs on port 9091 on 'localhost'
@@ -842,6 +854,15 @@ cleanup:
 
 # -- Job pod configuration
 jobs:
+  # -- The job watch of the backend.
+  watch:
+    podSource:
+      # -- Watch the job pods. The backend then gets OOM kills, evictions,
+      # preemptions and exit codes from Kubernetes. false is the escape hatch:
+      # the watch reads the AppWrapper only, as before. Then a GPU job with no
+      # GPU node is found only at the end of the AppWrapper warmup period, and
+      # a GPU image pull failure is reported as notScheduled.
+      enabled: true
   # -- Secret mounted into every job pod
   # Contains credentials jobs need at runtime (license key, etc.).
   secretName: "platforma-license"
@@ -851,6 +872,13 @@ jobs:
   # code); this is the deployment's ceiling on how many times it may try, whatever the block
   # says. 1 disables fallbacks. Must be >= 1.
   maxJobAttempts: 3
+
+  # -- Maximum number of attempts of one job that the infrastructure fails: the job could not be
+  # submitted, its software image could not be pulled, or its working directory was lost after
+  # the run. A block's workflow restarts such a job up to this limit.
+  # Does not count against maxJobAttempts. Must be >= 1. When unset, the backend uses 3, or
+  # kueue.imagePullMaxRetries plus one while that deprecated value is set.
+  # maxInfraJobAttempts: 3
 
   # -- Scratch (temporary) disk space for job commands.
   #

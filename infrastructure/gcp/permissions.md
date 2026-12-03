@@ -1,89 +1,81 @@
 # Permissions reference — GCP (GKE) install / update / teardown
 
-There are **two distinct principals** involved in a deployment, and they need
-different permissions:
+Two principals need different permissions:
 
 | Principal | Who / what it is | Section |
 |---|---|---|
-| **The operator** | The **human Google user** (or CI principal) who runs `install.sh`, re-runs it for updates, and runs `teardown.sh` from Cloud Shell or a local terminal. | [below](#permissions-for-the-operator-the-google-user-running-the-scripts) |
-| **The deployer SA** | `platforma-im-deployer@<project>` — the service account Infrastructure Manager runs Terraform under. Provisions every GCP resource. | [Fine-grained role set for the deployer SA](#fine-grained-role-set-for-the-deployer-sa) |
+| **The operator** | The Google user (or CI principal) who runs `install.sh` (install and updates) and `teardown.sh`. | [below](#permissions-for-the-operator-the-google-user-running-the-scripts) |
+| **The deployer SA** | `platforma-im-deployer@<project>`, the service account Infrastructure Manager runs Terraform under. It creates every GCP resource. | [Fine-grained role set for the deployer SA](#fine-grained-role-set-for-the-deployer-sa) |
 
-The split matters: **everything inside the Terraform module runs as the
-deployer SA**, not as the operator. The operator only needs permission for what
-the driver scripts (`install.sh` / `teardown.sh`) do directly via `gcloud` and
-`kubectl` — bootstrapping the deployer SA, submitting the Infrastructure Manager
-deployment, pre-staging the master secret, and (on teardown) deleting the
-chart's PVCs. The list below is derived from every `gcloud`/`kubectl` call the
-two scripts make under the operator's own credentials.
+Everything inside the Terraform modules runs as the deployer SA. The operator
+needs only what the scripts do directly with `gcloud` and `kubectl`: create the
+deployer SA, submit the IM deployments, pre-stage the master secret and, on
+teardown, delete the chart's PVCs.
 
 ## Permissions for the operator (the Google user running the scripts)
 
-Grant these on the **deployment project**. `install.sh` and re-runs (updates)
-need the same set; `teardown.sh` additionally needs the two `container.*` roles
-for the `get-credentials` + `kubectl` PVC cleanup it performs before deleting
-the deployment.
+Grant on the **deployment project**. Install and update need the same set.
+Teardown also needs the two `container.*` roles.
 
 | Role | Why the scripts need it | Script operation | install / update | teardown |
 |---|---|---|:--:|:--:|
-| `roles/billing.viewer` | Pre-flight check that billing is enabled on the project. | `gcloud beta billing projects describe` | ✅ | |
+| `roles/billing.viewer` | Pre-flight check that billing is enabled. | `gcloud beta billing projects describe` | ✅ | |
 | `roles/serviceusage.serviceUsageAdmin` | Enable the bootstrap APIs (`config`, `cloudquotas`) and create the Infrastructure Manager service identity. | `gcloud services enable …`; `gcloud beta services identity create` | ✅ | |
-| `roles/dns.reader` | List Cloud DNS managed zones to pick the domain, and read the zone's nameservers for the delegation pre-check. | `gcloud dns managed-zones list` / `describe` | ✅ | |
-| `roles/cloudquotas.viewer` | Detect existing quota preferences and read current effective limits (skip-collision + >10%-decrease pre-checks). | `gcloud [beta] quotas preferences/info describe` | ✅ | |
+| `roles/dns.reader` | List Cloud DNS zones and read the zone's nameservers for the delegation pre-check. | `gcloud dns managed-zones list` / `describe` | ✅ | |
+| `roles/cloudquotas.viewer` | Detect existing quota preferences and read effective limits (collision and >10%-decrease pre-checks). | `gcloud [beta] quotas preferences/info describe` | ✅ | |
 | `roles/iam.serviceAccountAdmin` | Create the `platforma-im-deployer` service account on first run. | `gcloud iam service-accounts create` / `describe` | ✅ | |
-| `roles/resourcemanager.projectIamAdmin` | Bind the deployer SA's role(s) on the project — including the default `roles/owner` grant. **See the Owner-grant note below.** | `gcloud projects add-iam-policy-binding` | ✅ | |
-| `roles/iam.serviceAccountUser` **on the deployer SA** | `actAs` the deployer SA when submitting / deleting the IM deployment (`apply --service-account=…`). | `gcloud infra-manager deployments apply` / `delete` | ✅ | ✅ |
-| `roles/config.admin` | Create, describe, update, and delete the Infrastructure Manager deployment. | `gcloud infra-manager deployments apply` / `describe` / `delete` | ✅ | ✅ |
-| `roles/secretmanager.admin` | Pre-stage the Platforma master secret (create the secret + add the first version) — Terraform reads it as a data source, so it must exist before apply. | `gcloud secrets create` / `versions add` / `describe` / `versions list` | ✅ | |
-| `roles/storage.admin` | **Install:** list the primary GCS bucket by label for the summary (`storage.buckets.list`). **Teardown:** `teardown.sh` also *empties* the bucket before the infra destroy (recursive object list + delete), which needs `storage.objects.list` + `storage.objects.delete`. A narrower custom role must include all three. | `gcloud storage buckets list`; `gcloud storage rm -r` | ✅ | ✅ |
-| `roles/container.clusterViewer` | Fetch cluster credentials (`get-credentials`) and list clusters, so `kubectl` can reach the cluster during teardown. | `gcloud container clusters list` / `get-credentials` | | ✅ |
-| `roles/container.developer` | `kubectl` scale the Platforma Deployment to zero and delete / patch (finalizer-strip) the retained PVCs before the IM delete. Supersedes `clusterViewer`; grant `roles/container.admin` if your org's Kubernetes RBAC needs the wider scope. | `kubectl scale` / `delete pvc` / `patch pvc` | | ✅ |
+| `roles/resourcemanager.projectIamAdmin` | Bind the deployer SA's role(s) on the project, including the default `roles/owner` grant. See [the note below](#the-rolesowner-grant-note). | `gcloud projects add-iam-policy-binding` | ✅ | |
+| `roles/iam.serviceAccountUser` **on the deployer SA** | `actAs` the deployer SA when submitting / deleting the IM deployments (`apply --service-account=…`). | `gcloud infra-manager deployments apply` / `delete` | ✅ | ✅ |
+| `roles/config.admin` | Create, describe, update and delete the Infrastructure Manager deployments. **Teardown (default, keeps the data):** lock the infra deployment and export / import its Terraform state: `config.deployments.lock`, `config.deployments.getLock`, `config.deployments.getState`, `config.deployments.updateState`, `config.deployments.unlock`. `teardown.sh` checks them before it changes anything. `DELETE_ALL_DATA=true` does not need them. | `gcloud infra-manager deployments apply` / `describe` / `delete` / `lock` / `export-lock` / `export-statefile` / `import-statefile` / `unlock` | ✅ | ✅ |
+| `roles/secretmanager.admin` | **Install:** keep every secret value in Secret Manager (master secret, admin password, license key, sign-in secrets, data-library keys): create the secrets, add versions, read them for the Kubernetes Secrets. **Teardown with `DELETE_ALL_DATA=true`:** delete these secrets and check that they are gone. The default teardown lists them. | `gcloud secrets create` / `versions add` / `versions access` / `describe` / `list` / `delete` | ✅ | ✅ |
+| `roles/storage.admin` | **Install:** list the buckets by label (`storage.buckets.list`), also to find a bucket that an earlier teardown kept. **Teardown, only to delete all data:** empty the bucket before the infra destroy (`storage.objects.list` + `storage.objects.delete`). A custom role must include all three. | `gcloud storage buckets list`; `gcloud storage rm -r` | ✅ | ✅ |
+| `roles/container.clusterViewer` | List clusters and fetch credentials so `kubectl` works during teardown. | `gcloud container clusters list` / `get-credentials` | | ✅ |
+| `roles/container.developer` (install) | Create the namespace `platforma` and the Kubernetes Secrets after the infra deployment (no secret value goes to Terraform). | `gcloud container clusters get-credentials`; `kubectl apply` (namespace, secrets) | ✅ | |
+| `roles/config.admin` (every install run, the first one too) | Apply the deployments and edit the `-platforma` Terraform state (remove the namespace and the Secrets that an older version left there): `config.deployments.create`, `update`, `get`, `list`, `delete`, `lock`, `getLock`, `getState`, `updateState`, `unlock`. `install.sh` checks all of them before it changes anything. | `gcloud infra-manager deployments lock` / `export-lock` / `export-statefile` / `import-statefile` / `unlock` | ✅ | |
+| `compute.disks.setLabels` (in `roles/compute.storageAdmin`, Editor, Owner) | **Teardown (default, keeps the data):** label the kept database disk (`platforma-installation=<cluster>`, `platforma-component=database`) before the cluster is deleted; GKE removes its own labels then. `teardown.sh` checks it with the Infrastructure Manager permissions. | `gcloud compute disks add-labels` | | ✅ |
+| `roles/file.editor`, `roles/compute.storageAdmin`, `roles/compute.networkAdmin`, `roles/servicenetworking.networksAdmin` (or Owner) | **Teardown with `DELETE_ALL_DATA=true` after an earlier teardown kept the data:** delete the kept Filestore instance, database disk, PSA range, peering and VPC network. The keep-mode summary also lists them (`compute.disks.list`, `file.instances.list`). | `gcloud filestore instances delete`; `gcloud compute disks delete`; `gcloud compute addresses delete`; `gcloud services vpc-peerings delete`; `gcloud compute networks delete` | | ✅ |
+| `roles/container.developer` | Scale the Platforma Deployment to zero, set the reclaim policy of the database PV, delete the retained PVCs and strip their finalizers. Supersedes `clusterViewer`. Use `roles/container.admin` if your Kubernetes RBAC needs the wider scope. | `kubectl scale` / `patch pv` / `delete pvc` / `patch pvc` | | ✅ |
 
 ### Manual Helm recovery needs more than `container.developer`
 
-The documented `teardown.sh` flow is fully covered by the operator set above: the
-operator only scales the Deployment to zero and deletes the PVCs (both allowed by
-`container.developer`), while the **deployer SA** removes the chart's RBAC
-(`roles`/`rolebindings`) during `terraform destroy`. But if you ever need to
-`helm uninstall` **by hand** — e.g. to clear a failed release before
-re-installing — that deletes RBAC directly, and `container.developer` **cannot**
-delete `roles`/`rolebindings` (`container.roles.delete` /
-`container.roleBindings.delete`). Run that manual cleanup as project **Owner** or
-with `roles/container.admin`.
+`teardown.sh` needs only the set above: the deployer SA removes the chart's
+RBAC during `terraform destroy`. A **manual** `helm uninstall` (e.g. to clear a
+failed release) deletes `roles` / `rolebindings` directly, which
+`container.developer` cannot do (`container.roles.delete` /
+`container.roleBindings.delete`). Run it as project **Owner** or with
+`roles/container.admin`.
 
 ### The `roles/owner`-grant note
 
-By default `install.sh` grants the deployer SA **`roles/owner`**. The operator
-role set above is enough to make that grant as-is — **the operator does not need
-to be a project Owner**. The deployer is a *service account*, and GCP allows
-`resourcemanager.projects.setIamPolicy` (part of `roles/resourcemanager.projectIamAdmin`,
-already in the table) to grant `roles/owner` to a service account directly. The
-stricter "grant Owner through the Console and accept an email invitation" rule
-applies only to granting Owner to **user** accounts — which the installer never
-does.
+`install.sh` grants the deployer SA **`roles/owner`**. The operator does **not**
+need to be a project Owner for that: `resourcemanager.projects.setIamPolicy`
+(in `roles/resourcemanager.projectIamAdmin`) may grant `roles/owner` to a
+service account. The "grant Owner through the Console and accept an email
+invitation" rule applies only to user accounts.
 
-Two things can still change this:
+Two cases change this:
 
-- **Delegated role grants / org policy.** If your organization restricts which
-  roles a `projectIamAdmin` may hand out (the IAM *delegated role grants*
-  feature), the Owner grant can be blocked even for a service account. Then use
-  the least-privilege deployer path below.
-- **No-Owner projects (regulated).** To avoid granting Owner to the SA at all,
-  give the deployer SA the [fine-grained role set](#fine-grained-role-set-for-the-deployer-sa)
-  below *instead*. `install.sh` currently grants Owner unconditionally, so this
-  path depends on the `SKIP_DEPLOYER_SA_OWNER_GRANT` follow-up noted under
-  "Apply the fine-grained role set".
+- **Delegated role grants / org policy.** If your organization limits which
+  roles a `projectIamAdmin` may grant, the Owner grant can fail even for a
+  service account. Use the fine-grained role set below.
+- **No-Owner projects (regulated).** Give the deployer SA the
+  [fine-grained role set](#fine-grained-role-set-for-the-deployer-sa) instead.
+  `install.sh` always grants Owner today, so remove that binding afterwards
+  (see [Apply the fine-grained role set](#apply-the-fine-grained-role-set)).
 
 ### Grant the operator role set
 
-Least-privilege operator (skips Owner; pair with the fine-grained deployer SA
-role set below). Run once as a project Owner or Org Admin:
+Least-privilege operator. Run once as a project Owner or Org Admin:
 
 ```bash
 PROJECT_ID=your-project
 OPERATOR="user:you@yourcompany.com"        # or "serviceAccount:ci@..." for CI
 DEPLOYER_SA="platforma-im-deployer@${PROJECT_ID}.iam.gserviceaccount.com"
 
-# Project-level roles the operator needs for install / update / teardown
+# Project-level roles the operator needs for install / update / teardown.
+# compute.storageAdmin: label the kept database disk (default teardown).
+# file.editor, compute.networkAdmin, servicenetworking.networksAdmin: delete
+# kept data with DELETE_ALL_DATA=true after an earlier teardown kept it.
 for role in \
   roles/billing.viewer \
   roles/serviceusage.serviceUsageAdmin \
@@ -95,7 +87,11 @@ for role in \
   roles/secretmanager.admin \
   roles/storage.admin \
   roles/container.clusterViewer \
-  roles/container.developer
+  roles/container.developer \
+  roles/compute.storageAdmin \
+  roles/file.editor \
+  roles/compute.networkAdmin \
+  roles/servicenetworking.networksAdmin
 do
   gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="${OPERATOR}" --role="${role}" \
@@ -111,30 +107,22 @@ gcloud iam service-accounts add-iam-policy-binding "${DEPLOYER_SA}" \
   --project="${PROJECT_ID}" --quiet
 ```
 
-> **Verification status:** this list is derived by statically tracing every
-> `gcloud`/`kubectl` call the driver scripts make under the operator's own
-> identity (`install.sh`, `teardown.sh`). Confirm against a real project by
-> running install → re-run (update) → teardown with an operator that has only
-> these roles; a `PERMISSION_DENIED` names the missing permission — add the
-> matching role and update this table.
+> **Verification status:** this list comes from a static trace of every
+> `gcloud` / `kubectl` call that `install.sh` and `teardown.sh` make as the
+> operator. To confirm it, run install → re-run → teardown with only these
+> roles. A `PERMISSION_DENIED` names the missing permission.
 
-## Two service accounts the deployer SA touches
-
-The deployer SA (the one IM runs Terraform under) creates **two more** service
-accounts during apply:
+## Service accounts
 
 | Service account | Used by | Role |
 |---|---|---|
-| `platforma-im-deployer@<project>.iam.gserviceaccount.com` | Infrastructure Manager (the deployer SA itself) | Provisions all infrastructure — needs the roles below |
-| `platforma-server@<project>.iam.gserviceaccount.com` | Platforma server pod runtime (via Workload Identity) | Read/write the primary GCS bucket; sign URLs |
-| `platforma-jobs@<project>.iam.gserviceaccount.com` | Job pods runtime (via Workload Identity) | Read/write the primary GCS bucket |
+| `platforma-im-deployer@<project>.iam.gserviceaccount.com` | Infrastructure Manager (the deployer SA) | Provisions all infrastructure. Needs the roles below. |
+| `platforma-server@<project>.iam.gserviceaccount.com` | Platforma server pod (Workload Identity) | Read/write the primary GCS bucket. Sign URLs. |
 
-The deployer SA creates the other two during apply and grants them their
-specific runtime roles. So when you grant the deployer SA permissions, you're
-granting it the ability to:
-
-1. Provision GCP resources (compute, storage, IAM, DNS, etc.)
-2. Create the runtime SAs and grant them their narrower runtime permissions
+The deployer SA creates the runtime SA during apply and grants it its
+narrower roles. Job pods get no Google service account and no Google Cloud
+permission: the backend moves all data. The `platforma-` prefix is `resource_name_prefix` (default
+`platforma`).
 
 ## Fine-grained role set for the deployer SA
 
@@ -144,20 +132,19 @@ granting it the ability to:
 | `roles/compute.networkAdmin` | Create VPC, subnet, static IPs, service-networking peering, Cloud Router + Cloud NAT (private-node egress) |
 | `roles/container.admin` | Create the GKE cluster + node pools, full kubectl/Helm access via OIDC |
 | `roles/file.editor` | Create Filestore instance |
-| `roles/storage.admin` | Create primary GCS bucket + grant runtime SAs `storage.objectAdmin` on it |
+| `roles/storage.admin` | Create primary GCS bucket + grant the server SA `storage.objectAdmin` on it |
 | `roles/dns.admin` | Create A + CNAME records inside the Cloud DNS managed zone |
 | `roles/certificatemanager.editor` | Create DNS authorization, managed cert, cert map + entry |
 | `roles/secretmanager.admin` | Create the auto-generated admin password secret + version |
-| `roles/iam.serviceAccountAdmin` | Create the runtime service accounts (`platforma-server`, `platforma-jobs`) |
-| `roles/iam.serviceAccountTokenCreator` | Grant `roles/iam.serviceAccountTokenCreator` to the runtime SAs on themselves (needed for GCS signBlob during URL signing) |
+| `roles/iam.serviceAccountAdmin` | Create the runtime service account (`platforma-server`) |
+| `roles/iam.serviceAccountTokenCreator` | Grant `roles/iam.serviceAccountTokenCreator` to the server SA on itself (needed for GCS signBlob during URL signing) |
 | `roles/resourcemanager.projectIamAdmin` | Add IAM bindings at the project level (Workload Identity bindings, runtime-SA project roles) |
 | `roles/cloudquotas.admin` | Submit `QuotaPreference` requests for the deployment-size preset |
-| `roles/artifactregistry.admin` | Create the quay.io pull-through cache repository (`<prefix>-containers`) and grant the runtime SAs `artifactregistry.reader` on it |
+| `roles/artifactregistry.admin` | Create the quay.io pull-through cache repository (`<prefix>-containers`) and grant the server SA `artifactregistry.reader` on it (the Google Batch path; job pods have no Google identity) |
 
 ## Apply the fine-grained role set
 
-Replace the `roles/owner` grant in `install.sh` with the loop below. Run once
-when bootstrapping the project:
+Run once when you bootstrap the project:
 
 ```bash
 PROJECT_ID=your-project
@@ -191,18 +178,9 @@ do
 done
 ```
 
-Then in the installer, set the env var so `install.sh` knows the deployer
-SA already exists with the right roles:
-
-```bash
-export SKIP_DEPLOYER_SA_OWNER_GRANT=true
-bash install.sh
-```
-
-> **TODO**: the env-var override above isn't implemented yet — `install.sh`
-> always grants `roles/owner`. Tracked as a follow-up to this doc; until then,
-> after running the loop above also delete the `roles/owner` binding the
-> installer adds:
+> **Not implemented yet:** an env var to stop `install.sh` from granting
+> `roles/owner` (planned name `SKIP_DEPLOYER_SA_OWNER_GRANT`). `install.sh`
+> always grants Owner today. After the install, remove that binding:
 >
 > ```bash
 > gcloud projects remove-iam-policy-binding "${PROJECT_ID}" \
@@ -211,9 +189,8 @@ bash install.sh
 
 ## Cross-project Cloud DNS zone
 
-If your Cloud DNS managed zone lives in a **different project** from the
-Platforma deployment (e.g. a central network-services project), the deployer
-SA needs `roles/dns.admin` on **that other project**, not the deployment one:
+If the Cloud DNS zone is in another project (e.g. a central network project),
+the deployer SA needs `roles/dns.admin` on **that** project:
 
 ```bash
 DNS_PROJECT=your-network-project
@@ -223,39 +200,34 @@ gcloud projects add-iam-policy-binding "${DNS_PROJECT}" \
   --condition=None
 ```
 
-Point the deployment at the DNS project:
+- **Tier 1 / Tier 2:** export `DNS_ZONE_PROJECT=<dns-project>`. `install.sh`
+  passes it to Terraform (`dns_zone_project`) and uses it for the delegation
+  pre-check.
+- **Tier 3:** set `dns_zone_project` in the `terraform-infra` tfvars.
 
-- **Tier-1 / Tier-2 (`install.sh`):** export `DNS_ZONE_PROJECT=<dns-project>`. The
-  installer forwards it to Terraform (`dns_zone_project`) and uses it for the
-  DNS-delegation pre-check.
-- **Tier-3 (local Terraform):** set `dns_zone_project` in your tfvars.
-
-The **operator** (the Google user running the scripts) also needs
-`roles/dns.reader` on the DNS project — `install.sh`'s delegation pre-check reads
-the zone's nameservers there before deploying.
+The operator also needs `roles/dns.reader` on the DNS project for that
+pre-check.
 
 ## Org-level constraints to know about
 
-- **`iam.disableServiceAccountKeyCreation`** — has no effect; the installer
-  doesn't create or use service-account JSON keys (it uses Workload Identity
-  for the runtime SAs and the IM-supplied identity for the deployer).
-- **`iam.allowedPolicyMemberDomains`** (Domain Restricted Sharing) — unaffects
-  the deployer's grants, all bindings are within your own org. Affects only
-  data libraries that point at S3 / cross-tenant GCS buckets where you'd need
-  `allUsers` or external-domain bindings.
-- **VPC Service Controls perimeter** — the deployer SA needs network access
-  to all the GCP service endpoints (storage.googleapis.com, container.googleapis.com,
-  etc). If your project is inside a VPC-SC perimeter, those services need to be
-  on the perimeter's allow-list.
+- **`iam.disableServiceAccountKeyCreation`**: no effect. The installer creates
+  no service-account JSON keys (Workload Identity for the server SA, the
+  IM-supplied identity for the deployer).
+- **`iam.allowedPolicyMemberDomains`** (Domain Restricted Sharing): no effect
+  on the deployer's grants, which stay in your org. It matters only for data
+  libraries in S3 or cross-tenant GCS buckets that would need `allUsers` or
+  external-domain bindings.
+- **VPC Service Controls perimeter**: the deployer SA must reach all GCP
+  service endpoints (`storage.googleapis.com`, `container.googleapis.com`,
+  etc.). Put those services on the perimeter's allow-list.
 
 ## Verifying the role set is sufficient
 
-Run the installer end-to-end against a project where the deployer SA has only
-the fine-grained roles (no `roles/owner`). If something fails with
-`Permission denied`, the gcloud error includes the missing permission name —
-add the matching role.
+Run the installer against a project where the deployer SA has only the
+fine-grained roles (no `roles/owner`). A `Permission denied` error names the
+missing permission. Add the matching role.
 
-The 12-role list above has been validated against the current Terraform
-module (deployment_size=small, ingress_enabled=true, htpasswd auto-gen,
-demo data library enabled). New variables / new resources may need additional
-roles — keep this doc in sync with `terraform/*.tf`.
+The role list was validated with `deployment_size=small`,
+`ingress_enabled=true`, the generated admin password and the demo data library.
+New variables or resources may need more roles. Keep this list in sync with
+`terraform-infra/*.tf` and `terraform-platforma/*.tf`.

@@ -229,7 +229,7 @@ spec:
             - "--runner-max-cpu-request={{ .Values.kueue.maxJobResources.cpu }}"
             {{- end }}
             {{- if .Values.kueue.maxJobResources.memory }}
-            - "--runner-max-ram-request={{ .Values.kueue.maxJobResources.memory }}"
+            - "--runner-max-memory-request={{ .Values.kueue.maxJobResources.memory }}"
             {{- end }}
             {{- end }}
             {{- /*
@@ -260,16 +260,19 @@ spec:
             {{- if hasKey .Values.jobs "maxJobAttempts" }}
             - "--runner-max-job-attempts={{ .Values.jobs.maxJobAttempts }}"
             {{- end }}
+            {{- if hasKey .Values.jobs "maxInfraJobAttempts" }}
+            - "--runner-max-infra-job-attempts={{ .Values.jobs.maxInfraJobAttempts }}"
+            {{- end }}
             - "--runner-enable-docker"
             # GPU availability (K8s never auto-probes; explicit on/off based on the GPU pool).
-            # When GPU is enabled, --runner-max-gpu-memory-request is required by the
+            # When GPU is enabled, --runner-gpu-max-vram-request is required by the
             # backend and forbidden otherwise — gate the flag on the same condition.
             {{- if .Values.kueue.pools.gpu.enabled }}
             - "--runner-gpu-available=enabled"
             {{- if not (and .Values.kueue.maxJobResources .Values.kueue.maxJobResources.gpuMemory) }}
             {{- fail "ERROR: kueue.maxJobResources.gpuMemory is required when kueue.pools.gpu.enabled=true.\nSet it to the largest VRAM available on a single GPU node in your cluster (e.g. 24Gi, 80Gi)." }}
             {{- end }}
-            - "--runner-max-gpu-memory-request={{ .Values.kueue.maxJobResources.gpuMemory }}"
+            - "--runner-gpu-max-vram-request={{ .Values.kueue.maxJobResources.gpuMemory }}"
             # GPU jobs run on a separate node pool; ceiling their CPU/RAM to the largest GPU
             # node's allocatable so oversized requests land there instead of staying Pending.
             {{- if not .Values.kueue.maxJobResources.gpuCpu }}
@@ -279,9 +282,14 @@ spec:
             {{- fail "ERROR: kueue.maxJobResources.gpuRam is required when kueue.pools.gpu.enabled=true.\nSet it to the allocatable RAM of the largest GPU node in your cluster (e.g. 128Gi, 192Gi)." }}
             {{- end }}
             - "--k8s-gpu-max-cpu-request={{ .Values.kueue.maxJobResources.gpuCpu }}"
-            - "--k8s-gpu-max-ram-request={{ .Values.kueue.maxJobResources.gpuRam }}"
+            - "--k8s-gpu-max-memory-request={{ .Values.kueue.maxJobResources.gpuRam }}"
             {{- else }}
             - "--runner-gpu-available=disabled"
+            {{- end }}
+            # Instance statistics from the Kueue ClusterQueues; kueue.instanceStats also creates the ClusterRole to read them.
+            {{- if .Values.kueue.instanceStats }}
+            - "--k8s-kueue-cluster-queue={{ include "platforma.kueue.uiClusterQueueName" . }}"
+            - "--k8s-kueue-cluster-queue={{ include "platforma.kueue.batchClusterQueueName" . }}"
             {{- end }}
             # OOM retries are off by default; set kueue.oomRetry=true to enable them.
             {{- if .Values.kueue.oomRetry }}
@@ -384,7 +392,9 @@ spec:
             {{- end }}
             {{- end }}
             {{- if not .Values.auth.showUserList }}
-            - "--no-show-user-list"
+            - "--show-user-list-to=nobody"
+            {{- else if .Values.auth.showUserListTo }}
+            - "--show-user-list-to={{ .Values.auth.showUserListTo }}"
             {{- end }}
             {{- if .Values.masterSecret.secretName }}
             - "--master-secret-file={{ include "platforma.path.secrets" . }}/master-secret/{{ .Values.masterSecret.secretKey }}"

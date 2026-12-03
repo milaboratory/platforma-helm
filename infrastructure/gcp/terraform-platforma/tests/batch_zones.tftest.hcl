@@ -12,21 +12,20 @@ mock_provider "random" {}
 
 variables {
   project_id              = "test-project"
-  master_secret_secret_id = "test-master-secret"
   gcs_bucket              = "test-bucket"
   filestore_instance_name = "test-filestore"
-  license_key             = "test-license"
   region                  = "us-central1"
   # sha256 of the mocked install.yaml below
-  appwrapper_install_yaml_sha256 = "75eb65728a461afea46ec0f45453fe865b76597f0967b64e4bb328753b497d29"
+  appwrapper_install_yaml_sha256 = "506145b98912425cdf160998240592f9ded082513bad6bcdbe911ff2ecdc876b"
 }
 
 override_data {
   target = data.http.appwrapper_manifest
   values = {
-    # Holds the upstream resources block once, so helm.tf's integrity
-    # postconditions pass without the real release download.
-    response_body = "image: quay.io/ibm/appwrapper:v1.2.0\n        resources:\n          limits:\n            cpu: \"2\"\n            memory: 128Mi\n          requests:\n            cpu: 100m\n            memory: 64Mi\n"
+    # Holds the image, the resources block and the config and annotation
+    # anchors once each, so helm.tf's integrity postconditions pass without the
+    # real release download.
+    response_body = "      leaderElection: true\n        kubectl.kubernetes.io/default-container: manager\nimage: quay.io/milaboratories/pl-containers:appwrapper-v1.2.3-milab.1\n        resources:\n          limits:\n            cpu: \"2\"\n            memory: 128Mi\n          requests:\n            cpu: 100m\n            memory: 64Mi\n"
   }
 }
 
@@ -35,7 +34,8 @@ override_data {
   values = {
     documents = []
     manifests = {
-      "/api/v1/namespaces/appwrapper-system" = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+      "/api/v1/namespaces/appwrapper-system"                                                 = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+      "/apis/apps/v1/namespaces/appwrapper-system/deployments/appwrapper-controller-manager" = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: appwrapper-controller-manager\n  namespace: appwrapper-system\n"
     }
   }
 }
@@ -59,12 +59,6 @@ override_data {
   }
 }
 
-override_data {
-  target = data.google_secret_manager_secret_version.master_secret
-  values = {
-    secret_data = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
-  }
-}
 
 run "batch_zones_default_keeps_cluster_zone_only" {
   # apply against the mock providers: the chart values are unknown at plan.

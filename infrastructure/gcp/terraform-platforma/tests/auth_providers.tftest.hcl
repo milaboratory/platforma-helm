@@ -30,7 +30,8 @@ override_data {
   values = {
     documents = []
     manifests = {
-      "/api/v1/namespaces/appwrapper-system" = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+      "/api/v1/namespaces/appwrapper-system"                                                 = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+      "/apis/apps/v1/namespaces/appwrapper-system/deployments/appwrapper-controller-manager" = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: appwrapper-controller-manager\n  namespace: appwrapper-system\n"
     }
   }
 }
@@ -54,12 +55,6 @@ override_data {
   }
 }
 
-override_data {
-  target = data.google_secret_manager_secret_version.master_secret
-  values = {
-    secret_data = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
-  }
-}
 
 run "combination_advertises_every_source_admin_last" {
   command = plan
@@ -68,11 +63,11 @@ run "combination_advertises_every_source_admin_last" {
     auth_method          = ""
     sso_provider         = "google"
     google_client_id     = "combo-client-id"
-    google_client_secret = "combo-client-secret"
+    google_client_secret_set = true
     ldap_server          = "ldaps://ldap.example.com:636"
-    ldap_search_password = "search-pw"
+    ldap_search_password_set = true
     enable_local_users   = true
-    htpasswd_content     = "combo:$apr1$hash"
+    htpasswd_provided     = true
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -89,7 +84,7 @@ run "combination_advertises_every_source_admin_last" {
   }
 
   assert {
-    condition     = length(kubernetes_secret.sso_client_secret) == 1 && length(kubernetes_secret.ldap_search_password) == 1 && length(kubernetes_secret.htpasswd_provided) == 1
+    condition     = one([for p in local.auth_providers : p if p.name == "corp"]).ldap.bindPasswordSecretRef.name == "platforma-ldap-search-password" && one([for p in local.auth_providers : p if p.name == "local"]).htpasswd.secretName == "platforma-htpasswd-provided"
     error_message = "all three auth Secrets must be created when every source is configured"
   }
 
@@ -107,7 +102,7 @@ run "admin_floor_alone_when_nothing_is_set" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -129,7 +124,7 @@ run "admin_floor_alone_when_nothing_is_set" {
   }
 
   assert {
-    condition     = length(kubernetes_secret.htpasswd_provided) == 0 && length(kubernetes_secret.ldap_search_password) == 0 && length(kubernetes_secret.sso_client_secret) == 0
+    condition     = length([for p in local.auth_providers : p if contains(["corp", "local", "google"], p.name)]) == 0
     error_message = "no auth Secret should be created when no source is configured"
   }
 }
@@ -142,7 +137,7 @@ run "htpasswd_file_advertised_only_through_enable_local_users" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = true
-    htpasswd_content   = "local:$apr1$hash"
+    htpasswd_provided   = true
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -154,7 +149,7 @@ run "htpasswd_file_advertised_only_through_enable_local_users" {
   }
 
   assert {
-    condition     = length(kubernetes_secret.htpasswd_provided) == 1
+    condition     = length([for p in local.auth_providers : p if p.name == "local"]) == 1
     error_message = "the htpasswd Secret must be created for the local source"
   }
 }
@@ -166,10 +161,10 @@ run "htpasswd_file_ignored_by_a_legacy_selector_that_did_not_choose_it" {
     auth_method          = "google"
     sso_provider         = "none"
     google_client_id     = "legacy-client-id"
-    google_client_secret = "legacy-client-secret"
+    google_client_secret_set = true
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = "orphan:$apr1$hash"
+    htpasswd_provided     = true
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -188,11 +183,11 @@ run "admin_regexps_land_under_their_own_source" {
     auth_method          = ""
     sso_provider         = "google"
     google_client_id     = "regexp-client-id"
-    google_client_secret = "regexp-client-secret"
+    google_client_secret_set = true
     ldap_server          = "ldaps://ldap.example.com:636"
-    ldap_search_password = "search-pw"
+    ldap_search_password_set = true
     enable_local_users   = true
-    htpasswd_content     = "regexp:$apr1$hash"
+    htpasswd_provided     = true
     sso_admin_users      = "alice@example.com;^ops-.*$"
     ldap_admin_users     = "svc-admin"
     local_admin_users    = ""
@@ -226,10 +221,10 @@ run "admin_regexps_trim_spaces_and_drop_the_trailing_empty_pattern" {
     auth_method          = ""
     sso_provider         = "google"
     google_client_id     = "trim-client-id"
-    google_client_secret = "trim-client-secret"
+    google_client_secret_set = true
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = " alice@example.com ; ^ops-.*$ ; "
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -249,7 +244,7 @@ run "legacy_selector_ldap_configures_one_source" {
     sso_provider       = "none"
     ldap_server        = "ldaps://ldap.example.com:636"
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -268,10 +263,10 @@ run "legacy_selector_google_configures_one_source" {
     auth_method          = "google"
     sso_provider         = "none"
     google_client_id     = "legacy-google-id"
-    google_client_secret = "legacy-google-secret"
+    google_client_secret_set = true
     ldap_server          = ""
     enable_local_users   = false
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -283,7 +278,7 @@ run "legacy_selector_google_configures_one_source" {
   }
 
   assert {
-    condition     = length(kubernetes_secret.sso_client_secret) == 1
+    condition     = length([for p in local.auth_providers : p if p.name == "google"]) == 1
     error_message = "the sso_client_secret Secret must be created for the legacy google selector"
   }
 }
@@ -296,7 +291,7 @@ run "legacy_selector_htpasswd_configures_one_source" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = "legacy:$apr1$hash"
+    htpasswd_provided   = true
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -316,7 +311,7 @@ run "legacy_selector_rejects_an_unknown_value" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -333,7 +328,7 @@ run "legacy_selector_accepts_empty" {
     sso_provider       = "none"
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -352,10 +347,10 @@ run "legacy_google_selector_ignores_a_leftover_ldap_server" {
     auth_method          = "google"
     sso_provider         = "none"
     google_client_id     = "leftover-ldap-id"
-    google_client_secret = "leftover-ldap-secret"
+    google_client_secret_set = true
     ldap_server          = "ldaps://ldap.example.com:636"
     enable_local_users   = false
-    htpasswd_content     = ""
+    htpasswd_provided     = false
     sso_admin_users      = ""
     ldap_admin_users     = ""
     local_admin_users    = ""
@@ -367,8 +362,8 @@ run "legacy_google_selector_ignores_a_leftover_ldap_server" {
   }
 
   assert {
-    condition     = length(kubernetes_secret.ldap_search_password) == 0
-    error_message = "the ldap_search_password Secret must not be created when corp is not advertised"
+    condition     = length([for p in local.auth_providers : p if p.name == "corp"]) == 0
+    error_message = "corp must not be advertised"
   }
 }
 
@@ -381,7 +376,7 @@ run "sso_required_field_check_reads_sso_provider_google" {
     google_client_id   = ""
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -399,7 +394,7 @@ run "sso_required_field_check_reads_sso_provider_entra" {
     entra_tenant_id    = ""
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""
@@ -417,7 +412,7 @@ run "sso_required_field_check_reads_sso_provider_oidc" {
     oidc_issuer        = ""
     ldap_server        = ""
     enable_local_users = false
-    htpasswd_content   = ""
+    htpasswd_provided   = false
     sso_admin_users    = ""
     ldap_admin_users   = ""
     local_admin_users  = ""

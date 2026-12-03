@@ -1,6 +1,6 @@
-# Proves the Google-SSO client-secret value flow WITHOUT a cluster:
-#   var.google_client_secret -> kubernetes_secret.sso_client_secret
-#                             -> the auth_providers entry's sso.clientSecret.secretName
+# Proves the Google-SSO wiring WITHOUT a cluster: the SSO entry names the
+# Secret platforma-sso-client-secret. The secret value never reaches
+# Terraform: install.sh creates that Secret (create_k8s_secrets).
 # Providers are mocked; the appwrapper http/kubectl data sources are overridden
 # so the mocked plan doesn't choke on unknown for_each keys.
 #
@@ -39,7 +39,8 @@ run "google_sso_wires_client_secret" {
     values = {
       documents = []
       manifests = {
-        "/api/v1/namespaces/appwrapper-system" = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+        "/api/v1/namespaces/appwrapper-system"                                                 = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: appwrapper-system\n"
+      "/apis/apps/v1/namespaces/appwrapper-system/deployments/appwrapper-controller-manager" = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: appwrapper-controller-manager\n  namespace: appwrapper-system\n"
       }
     }
   }
@@ -65,37 +66,14 @@ run "google_sso_wires_client_secret" {
     }
   }
 
-  # Mocked Secret Manager returns a random string; supply a valid base64 value
-  # (>= 32 raw bytes) so the master-secret precondition passes.
-  override_data {
-    target = data.google_secret_manager_secret_version.master_secret
-    values = {
-      secret_data = "MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE="
-    }
-  }
 
   assert {
     condition     = one([for p in local.auth_providers : p if p.type == "sso"]).sso.clientSecret.secretName == "platforma-sso-client-secret"
-    error_message = "google_client_secret did not map to the SSO entry's sso.clientSecret.secretName"
+    error_message = "the SSO entry does not name the Secret platforma-sso-client-secret"
   }
 
   assert {
     condition     = one([for p in local.auth_providers : p if p.type == "sso"]).sso.accessType == "offline"
     error_message = "google preset must set accessType=offline so Google issues a refresh token"
-  }
-
-  assert {
-    condition     = length(kubernetes_secret.sso_client_secret) == 1
-    error_message = "kubernetes_secret.sso_client_secret was not created for google auth"
-  }
-
-  assert {
-    condition     = kubernetes_secret.sso_client_secret[0].metadata[0].name == "platforma-sso-client-secret"
-    error_message = "sso secret has the wrong name"
-  }
-
-  assert {
-    condition     = kubernetes_secret.sso_client_secret[0].data["client-secret"] == var.google_client_secret
-    error_message = "sso secret value does not equal var.google_client_secret"
   }
 }

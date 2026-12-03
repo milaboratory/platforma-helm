@@ -45,6 +45,21 @@
       "Resource": "*"
     },
     {
+      "Sid": "SecretsManagerForInstallerParameters",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:CreateSecret",
+        "secretsmanager:DeleteSecret",
+        "secretsmanager:DescribeSecret",
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:PutSecretValue",
+        "secretsmanager:UpdateSecret",
+        "secretsmanager:TagResource",
+        "secretsmanager:UntagResource"
+      ],
+      "Resource": "arn:aws:secretsmanager:<REGION>:<ACCOUNT_ID>:secret:platforma/<CLUSTER_NAME>/*"
+    },
+    {
       "Sid": "SecretsManagerForEcrPullThroughCache",
       "Effect": "Allow",
       "Action": [

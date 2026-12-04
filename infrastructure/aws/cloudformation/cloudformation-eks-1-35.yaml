@@ -25,10 +25,12 @@ Metadata:
           - PublicSubnetIds
           - VpcCidr
       - Label:
-          default: 'DNS / TLS (required)'
+          default: 'DNS / TLS'
         Parameters:
           - DomainName
           - HostedZoneId
+          - CertificateArn
+          - LoadBalancerScheme
       - Label:
           default: Platforma
         Parameters:
@@ -79,6 +81,7 @@ Metadata:
           default: Storage
         Parameters:
           - S3BucketName
+          - S3IntelligentTiering
           - JobsPolicyArns
       - Label:
           default: 'Data libraries (optional, up to 3 external read-only S3 buckets)'
@@ -139,12 +142,18 @@ Metadata:
         default: 'Secrets revision (raise it after you change a secret parameter)'
       S3BucketName:
         default: S3 bucket name (auto-generate if empty)
+      S3IntelligentTiering:
+        default: 'Move results to S3 Intelligent-Tiering (cheaper when not read)'
       JobsPolicyArns:
         default: 'IAM policy ARNs for job pods (optional; empty = no AWS rights)'
       DomainName:
         default: 'Domain name (e.g. platforma.example.com)'
       HostedZoneId:
-        default: 'Route53 hosted zone ID (e.g. Z0123456789ABCDEF)'
+        default: 'Route53 hosted zone ID (e.g. Z0123456789ABCDEF; may be empty only with a certificate ARN)'
+      CertificateArn:
+        default: 'Existing ACM certificate ARN (empty = the stack creates one in the hosted zone)'
+      LoadBalancerScheme:
+        default: 'Load balancer scheme (internal = reachable only from your network)'
       EnableLocalUsers:
         default: 'Also allow local htpasswd logins (break-glass)'
       AuthMethod:
@@ -708,6 +717,19 @@ Parameters:
       as platforma-<ClusterName>-<random> (unique per stack creation).
       The bucket is retained on stack deletion for data safety.
 
+  S3IntelligentTiering:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >
+      Move the objects of the primary storage bucket to S3 Intelligent-Tiering.
+      An object not read for 30 days costs less, and less again after 90 days;
+      a read brings it back at once, with no retrieval fee. Only the instant
+      tiers are used, so Platforma reads every object as before. 'false' keeps
+      new objects in S3 Standard. A rule that aborts incomplete multipart
+      uploads after 7 days is set either way. The stack owns the lifecycle
+      rules of its bucket: a stack update replaces rules set by hand.
+
   # --- IAM / IRSA roles ---
   # Always created (required for Platforma):
   #   - EKS cluster role (AmazonEKSClusterPolicy)
@@ -717,15 +739,47 @@ Parameters:
   #   - Platforma IRSA role (S3 access for primary storage)
   #   - Cluster Autoscaler IRSA role (for node group scaling)
   #   - ALB Controller IRSA role + policy (for Ingress via Application Load Balancer)
-  #   - External DNS IRSA role + policy (for automatic Route53 DNS record management)
+  #   - External DNS IRSA role + policy (Route53 record management; only with HostedZoneId)
 
-  # --- DNS / TLS (required) ---
+  # --- DNS / TLS ---
+  # The Desktop App connects via TLS, so DomainName always needs a valid
+  # certificate: the stack creates one and validates it in HostedZoneId, or
+  # CertificateArn names an existing one.
   HostedZoneId:
-    Type: 'AWS::Route53::HostedZone::Id'
+    # String, not AWS::Route53::HostedZone::Id: a zone-typed parameter cannot be
+    # left empty.
+    Type: String
+    Default: ''
+    AllowedPattern: '^(Z[A-Z0-9]{1,31})?$'
+    ConstraintDescription: 'Must be a Route53 hosted zone ID (e.g. Z0123456789ABCDEF) or empty'
     Description: >
-      Route53 hosted zone ID. Required — used for ACM certificate DNS validation
-      and External DNS record management. The Desktop App connects via TLS,
-      so a valid domain with a certificate is mandatory.
+      Route53 hosted zone ID for DomainName. The stack validates its certificate
+      in this zone, and External DNS writes the Platforma record to it. May be
+      empty only when CertificateArn is set: then the stack installs no External
+      DNS, and you create the DNS record of DomainName yourself, pointing to the
+      load balancer.
+
+  CertificateArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/[a-zA-Z0-9-]+)?$'
+    ConstraintDescription: 'Must be an ACM certificate ARN or empty'
+    Description: >
+      ARN of an existing ACM certificate in this region that covers DomainName,
+      for example a wildcard certificate. The load balancer uses it, and the
+      stack creates no certificate. Leave empty to let the stack create one and
+      validate it in HostedZoneId.
+
+  LoadBalancerScheme:
+    Type: String
+    Default: internet-facing
+    AllowedValues: [internet-facing, internal]
+    Description: >
+      internet-facing: the load balancer has public addresses and needs public
+      subnets. internal: it has addresses in the private subnets and is
+      reachable only from the VPC and the networks connected to it, for example
+      over a VPN. A change on an existing stack replaces the load balancer, so
+      its DNS name changes.
 
   DomainName:
     Type: String
@@ -733,7 +787,8 @@ Parameters:
     ConstraintDescription: 'Must be a valid domain name (e.g. platforma.example.com)'
     Description: >
       Domain name for the Platforma endpoint (e.g. platforma.example.com).
-      An ACM certificate will be created and validated via Route53.
+      The certificate (created by the stack or given in CertificateArn) must
+      cover it.
 
   # Controller versions are managed internally — not exposed as parameters.
 
@@ -745,7 +800,7 @@ Mappings:
     EKS:
       Version: "1.35"
     Platforma:
-      Version: "5.1.3"
+      Version: "5.1.4"
   # Git and the production S3 object share this unversioned /assets prefix, so
   # a deployer left on the default reads the same files this repo holds. The
   # preview publish job writes a TTL'd copy under pr/<version>/ and points a
@@ -952,6 +1007,7 @@ Mappings:
 Conditions:
   CreateNewVpc: !Equals [!Ref VpcId, '']
   AutoGenerateS3Name: !Equals [!Ref S3BucketName, '']
+  S3IntelligentTieringEnabled: !Equals [!Ref S3IntelligentTiering, 'true']
   HasJobsPolicyArns: !Not [!Equals [!Join ['', !Ref JobsPolicyArns], '']]
   HasPublicSubnets: !Not [!Equals [!Select [0, !Ref PublicSubnetIds], '']]
   GpuEnabled: !Equals [!Ref EnableGpu, 'true']
@@ -1043,6 +1099,9 @@ Conditions:
       - !Equals [!Ref EnableLocalUsers, 'true']
   SystemAZa: !Equals [!Ref SystemNodeAZ, 'a']
   SystemAZb: !Equals [!Ref SystemNodeAZ, 'b']
+  HasHostedZone: !Not [!Equals [!Ref HostedZoneId, '']]
+  CreateCertificate: !Equals [!Ref CertificateArn, '']
+  InternalLoadBalancer: !Equals [!Ref LoadBalancerScheme, 'internal']
 
 # =============================================================================
 # Rules — fail fast on invalid parameter combinations
@@ -1147,6 +1206,13 @@ Rules:
         AssertDescription: >
           PrivateSubnetIds requires exactly 3 subnet IDs when using an existing VPC.
           Provide 3 comma-separated private subnet IDs (one per AZ).
+  # The stack validates the certificate it creates in the hosted zone, so a
+  # stack without a zone must bring its own certificate.
+  CertificateArnRequiredWithoutZone:
+    RuleCondition: !Equals [!Ref HostedZoneId, '']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CertificateArn, '']]
+        AssertDescription: CertificateArn is required when HostedZoneId is empty
 
 # =============================================================================
 # Resources
@@ -1983,6 +2049,7 @@ Resources:
 
   ExternalDNSPolicy:
     Type: AWS::IAM::ManagedPolicy
+    Condition: HasHostedZone
     Properties:
       ManagedPolicyName: !Sub '${ClusterName}-${AWS::Region}-external-dns-policy'
       PolicyDocument:
@@ -2003,6 +2070,7 @@ Resources:
 
   ExternalDNSRole:
     Type: AWS::IAM::Role
+    Condition: HasHostedZone
     Properties:
       RoleName: !Sub '${ClusterName}-${AWS::Region}-external-dns-irsa'
       AssumeRolePolicyDocument:
@@ -3253,7 +3321,7 @@ Resources:
           - Name: ALB_ROLE_ARN
             Value: !GetAtt ALBControllerRole.Arn
           - Name: EXTERNALDNS_ROLE_ARN
-            Value: !GetAtt ExternalDNSRole.Arn
+            Value: !If [HasHostedZone, !GetAtt ExternalDNSRole.Arn, '']
           - Name: HOSTED_ZONE_ID
             Value: !Ref HostedZoneId
           - Name: KUBERNETES_VERSION
@@ -3607,22 +3675,29 @@ Resources:
                   done
 
                 # --- Block 4: EXTERNAL DNS (before ALB to avoid mutating webhook race) ---
+                # Only with a hosted zone. Without one, the DNS record is managed
+                # outside the stack, and an update that empties the zone uninstalls it.
                 - |
                   [ "${TEARDOWN:-false}" = "true" ] && exit 0
                   echo "=== [4/5] EXTERNAL DNS ==="
-                  helm repo add external-dns https://kubernetes-sigs.github.io/external-dns/
-                  helm repo update
-                  helm upgrade --install external-dns external-dns/external-dns \
-                    --version $EXTERNAL_DNS_VERSION \
-                    -n $NAMESPACE --create-namespace \
-                    --set policy=sync \
-                    --set registry=txt \
-                    --set txtOwnerId=$CLUSTER_NAME \
-                    --set "extraArgs[0]=--zone-id-filter=$HOSTED_ZONE_ID" \
-                    --set serviceAccount.create=true \
-                    --set serviceAccount.name=external-dns \
-                    --set "serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$EXTERNALDNS_ROLE_ARN" \
-                    --atomic --timeout 3m
+                  if [ -z "$HOSTED_ZONE_ID" ]; then
+                    echo "HostedZoneId is empty: no external-dns"
+                    helm uninstall external-dns -n $NAMESPACE --ignore-not-found --wait --timeout 3m || true
+                  else
+                    helm repo add external-dns https://kubernetes-sigs.github.io/external-dns/
+                    helm repo update
+                    helm upgrade --install external-dns external-dns/external-dns \
+                      --version $EXTERNAL_DNS_VERSION \
+                      -n $NAMESPACE --create-namespace \
+                      --set policy=sync \
+                      --set registry=txt \
+                      --set txtOwnerId=$CLUSTER_NAME \
+                      --set "extraArgs[0]=--zone-id-filter=$HOSTED_ZONE_ID" \
+                      --set serviceAccount.create=true \
+                      --set serviceAccount.name=external-dns \
+                      --set "serviceAccount.annotations.eks\.amazonaws\.com/role-arn=$EXTERNALDNS_ROLE_ARN" \
+                      --atomic --timeout 3m
+                  fi
 
                 # --- Block 5: ALB CONTROLLER + WEBHOOK PROBE ---
                 - |
@@ -3841,7 +3916,20 @@ Resources:
           - Name: DOMAIN_NAME
             Value: !Ref DomainName
           - Name: CERTIFICATE_ARN
-            Value: !Ref Certificate
+            Value: !If [CreateCertificate, !Ref Certificate, !Ref CertificateArn]
+          - Name: LB_SCHEME
+            Value: !Ref LoadBalancerScheme
+          # An internal load balancer gets its subnets explicitly, so existing
+          # private subnets need no kubernetes.io/role/internal-elb tag. Empty
+          # for internet-facing, which keeps subnet discovery by tags.
+          - Name: LB_SUBNETS
+            Value: !If
+              - InternalLoadBalancer
+              - !If
+                - CreateNewVpc
+                - !Join [',', [!Ref PrivateSubnet1, !Ref PrivateSubnet2, !Ref PrivateSubnet3]]
+                - !Join [',', !Ref PrivateSubnetIds]
+              - ''
           - Name: EFS_FILE_SYSTEM_ID
             Value: !Ref EfsFileSystem
           - Name: S3_BUCKET
@@ -4380,7 +4468,8 @@ Resources:
                     tls:
                       enabled: true
                     annotations:
-                      alb.ingress.kubernetes.io/scheme: internet-facing
+                      alb.ingress.kubernetes.io/scheme: $LB_SCHEME
+                      ${LB_SUBNETS:+alb.ingress.kubernetes.io/subnets: $LB_SUBNETS}
                       alb.ingress.kubernetes.io/target-type: ip
                       alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
                       alb.ingress.kubernetes.io/certificate-arn: $CERTIFICATE_ARN
@@ -4686,10 +4775,14 @@ Resources:
       ClusterAutoscalerChartVersion: '9.56.0'
       ExternalDnsVersion: '1.20.0'
       AlbControllerVersion: '3.0.0'
+      # external-dns is installed only with a hosted zone, so a changed zone
+      # re-runs the deployer.
+      HostedZoneId: !Ref HostedZoneId
       # Bump for non-version buildspec changes (new flags, RBAC, install order)
       # 5: gp3-retain StorageClass and Retain on the database and logs PVs.
       # 6: AppWrapper operator config (maxConcurrentReconciles, admissionGracePeriod).
-      BuildSpecRevision: '6'
+      # 7: external-dns only with a hosted zone.
+      BuildSpecRevision: '7'
 
   TriggerPlatformaDeploy:
     Type: AWS::CloudFormation::CustomResource
@@ -4703,7 +4796,6 @@ Resources:
       - EfsMountTarget2
       - EfsMountTarget3
       - S3Bucket
-      - Certificate
     Properties:
       ServiceToken: !GetAtt TriggerHelmDeployFunction.Arn
       CodeBuildProject: !Sub '${ClusterName}-platforma-deployer'
@@ -4764,6 +4856,21 @@ Resources:
       LdapSearchRules: !Ref LdapSearchRules
       LdapSearchUser: !Ref LdapSearchUser
       DomainName: !Ref DomainName
+      # The Ingress carries the certificate, the scheme and the subnets of an
+      # internal load balancer, so a change to any of them re-runs the deployer.
+      # LoadBalancerSubnets has the same value as LB_SUBNETS of the deployer.
+      # The Ref inside Fn::If is also the condition-aware dependency on
+      # Certificate (DependsOn cannot name a conditional resource), so the
+      # deploy waits for the certificate.
+      CertificateArn: !If [CreateCertificate, !Ref Certificate, !Ref CertificateArn]
+      LoadBalancerScheme: !Ref LoadBalancerScheme
+      LoadBalancerSubnets: !If
+        - InternalLoadBalancer
+        - !If
+          - CreateNewVpc
+          - !Join [',', [!Ref PrivateSubnet1, !Ref PrivateSubnet2, !Ref PrivateSubnet3]]
+          - !Join [',', !Ref PrivateSubnetIds]
+        - ''
       DeploymentSize: !Ref DeploymentSize
       DataLibrary1Name: !Ref DataLibrary1Name
       DataLibrary1Bucket: !Ref DataLibrary1Bucket
@@ -4876,6 +4983,23 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+      # The backend alone deletes results (infrastructure contract, fact 630): no rule
+      # expires an object. Intelligent-Tiering is the one allowed class change; its
+      # archive tiers need a separate IntelligentTieringConfiguration and stay off.
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - !If
+            - S3IntelligentTieringEnabled
+            - Id: intelligent-tiering
+              Status: Enabled
+              Transitions:
+                - StorageClass: INTELLIGENT_TIERING
+                  TransitionInDays: 0
+            - !Ref AWS::NoValue
       Tags:
         - Key: platforma
           Value: !Ref ClusterName
@@ -4957,6 +5081,7 @@ Resources:
   # ---------------------------------------------------------------------------
   Certificate:
     Type: AWS::CertificateManager::Certificate
+    Condition: CreateCertificate
     Properties:
       DomainName: !Ref DomainName
       ValidationMethod: DNS

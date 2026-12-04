@@ -147,6 +147,12 @@ variable "s3_force_destroy" {
   default     = false
 }
 
+variable "s3_intelligent_tiering" {
+  type        = bool
+  description = "Move the objects of the primary S3 bucket to S3 Intelligent-Tiering (instant tiers only, so Platforma reads every object as before). An object not read for 30 days costs less, and less again after 90 days. false keeps new objects in S3 Standard. Matches the CloudFormation S3IntelligentTiering parameter."
+  default     = true
+}
+
 # -----------------------------------------------------------------------------
 # Ingress / DNS / TLS — Route53 + ACM. Ingress is on by default because the
 # Desktop App connects over TLS. Set ingress_enabled = false only for

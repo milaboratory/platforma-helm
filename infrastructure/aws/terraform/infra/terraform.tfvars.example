@@ -44,6 +44,7 @@ route53_zone_id = "Z0123456789ABCDEFGHIJ"
 # `terraform output -raw s3_bucket_name` to the platforma module.
 # s3_bucket_name = ""
 # s3_force_destroy = false  # true lets `destroy` delete a non-empty bucket
+# s3_intelligent_tiering = true  # false keeps new objects in S3 Standard
 
 # --- Extra cluster admins ----------------------------------------------------
 # Only needed when a DIFFERENT principal applies platforma (e.g. a CI

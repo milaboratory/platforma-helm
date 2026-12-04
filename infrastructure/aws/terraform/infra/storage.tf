@@ -89,6 +89,35 @@ resource "aws_s3_bucket_public_access_block" "main" {
   restrict_public_buckets = true
 }
 
+# The backend alone deletes results (infrastructure contract, fact 630): no rule expires an
+# object. Intelligent-Tiering is the one allowed class change; its archive tiers need a separate
+# aws_s3_bucket_intelligent_tiering_configuration and stay off.
+resource "aws_s3_bucket_lifecycle_configuration" "main" {
+  bucket = aws_s3_bucket.main.id
+
+  rule {
+    id     = "abort-incomplete-multipart-uploads"
+    status = "Enabled"
+    filter {}
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+
+  dynamic "rule" {
+    for_each = var.s3_intelligent_tiering ? [1] : []
+    content {
+      id     = "intelligent-tiering"
+      status = "Enabled"
+      filter {}
+      transition {
+        days          = 0
+        storage_class = "INTELLIGENT_TIERING"
+      }
+    }
+  }
+}
+
 data "aws_iam_policy_document" "s3_main" {
   statement {
     sid       = "DenyInsecureTransport"

@@ -172,6 +172,7 @@ aws ssm delete-parameter --name "${PARAM_NAME}" --region "${AWS_REGION}"
 | `auth_method` | `htpasswd` | `htpasswd` auto-generates one `platforma` user (password in SSM at `/<cluster>/platforma/users-password`) unless you set `htpasswd_content` (bcrypt, e.g. `htpasswd -nB user`). `ldap` uses the chart's LDAP support (`ldap_*` variables) |
 | `data_libraries` | — | External S3 buckets shown in the Desktop App. Entries without `access_key` use the Platforma IRSA role (bucket must be in this account). Entries with credentials become Kubernetes Secrets. Pass the **same list** to both modules |
 | `enable_demo_data_library` | `true` | Adds MiLaboratories' read-only demo dataset |
+| `s3_intelligent_tiering` | `true` | Moves the objects of the primary bucket to S3 Intelligent-Tiering: an object not read for 30 days costs less, and less again after 90 days. Instant tiers only, so Platforma reads every object as before. S3 charges about $0.01 per 1,000 objects moved, once, and about $0.0025 per 1,000 objects a month for monitoring; objects under 128 KB stay in S3 Standard. Incomplete multipart uploads are aborted after 7 days either way. The module owns the lifecycle rules of the bucket: an apply replaces rules set by hand |
 | `chart_version` | `4.1.2` | Chart from `oci://ghcr.io/milaboratory/platforma-helm/platforma` |
 | `chart_local_path` | `""` | Install from a local chart directory or `.tgz` (development, air-gapped) |
 | `platforma_image` | `""` | Overrides the container image |

@@ -215,6 +215,7 @@ CloudFormation does not create the IdP application. Register an application for 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | S3 bucket name | *(auto-generated)* | Empty generates `platforma-<ClusterName>-<random>`, unique per stack, so retries never collide with retained buckets. The bucket is retained on stack deletion. |
+| Move results to S3 Intelligent-Tiering | `true` | Objects not read for 30 days cost less, and less again after 90 days. A read brings an object back at once, with no retrieval fee. Only the instant tiers are used, so Platforma reads every object as before. S3 charges about $0.01 per 1,000 objects moved, once, and about $0.0025 per 1,000 objects a month for monitoring; objects under 128 KB stay in S3 Standard. Incomplete multipart uploads are aborted after 7 days either way. The stack owns the lifecycle rules of the bucket: an update replaces rules set by hand. |
 
 ![CloudFormation parameters — storage and data libraries](images/cf-parameters-5.png)
 

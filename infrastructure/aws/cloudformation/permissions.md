@@ -131,6 +131,8 @@ The tables below list the actions by service and purpose.
 | `s3:PutBucketPolicy` | `*` | Set S3 bucket policy (HTTPS enforcement, access restriction) |
 | `s3:GetBucketPolicy` | `*` | Read bucket policy state |
 | `s3:DeleteBucketPolicy` | `*` | Cleanup |
+| `s3:PutLifecycleConfiguration` | `*` | Set the lifecycle rules (abort incomplete uploads, Intelligent-Tiering) |
+| `s3:GetLifecycleConfiguration` | `*` | Read the lifecycle rules |
 | `s3:TagResource` | Bucket | Tag the bucket (CloudFormation stack tag propagation) |
 
 ### ACM / Route53 (required — TLS certificate and DNS)

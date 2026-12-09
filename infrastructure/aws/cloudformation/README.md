@@ -15,7 +15,7 @@ Use it for a new EKS cluster that the stack owns end to end (infra, cluster, add
 | Item | Notes |
 |------|-------|
 | AWS account | A new account has all required permissions. For sub-accounts, see [permissions.md](permissions.md). |
-| Route53 hosted zone + registered domain | Required. The Desktop App needs TLS with a valid certificate. See [domain-guide.md](domain-guide.md). |
+| Route53 hosted zone + registered domain | Required, unless you bring your own certificate and DNS record (see [Internal load balancer and your own DNS](#internal-load-balancer-and-your-own-dns)). The Desktop App needs TLS with a valid certificate. See [domain-guide.md](domain-guide.md). |
 | S3 data libraries | External buckets with sample data. You need at least the bucket name. A bucket in another AWS account also needs an access key and secret key. |
 | License key | [platforma.bio/getlicense](https://platforma.bio/getlicense) or [licensing@milaboratories.com](mailto:licensing@milaboratories.com) |
 | Desktop App | [platforma.bio/downloads](https://platforma.bio/downloads) |
@@ -81,17 +81,37 @@ Enter a **stack name** (for example `platforma-prod`). The parameter description
 |-----------|---------|-------------|
 | VPC ID | *(empty = create new)* | Or an existing VPC ID |
 | Private subnet IDs | `,,` | Exactly 3 private subnets (one per AZ), required with an existing VPC. **Do not clear the `,,` placeholder** when creating a new VPC. |
-| Public subnet IDs | `,,` | Exactly 3 public subnets for the ALB, required with an existing VPC. Same placeholder rule. |
+| Public subnet IDs | `,,` | Exactly 3 public subnets for the ALB, required with an existing VPC unless the load balancer is internal. Same placeholder rule. |
 | VPC CIDR | `10.0.0.0/16` | CIDR for a new VPC. Ignored with an existing VPC. |
 
-### DNS / TLS (required)
+### DNS / TLS
 
-| Parameter | Description |
-|-----------|-------------|
-| **Route53 hosted zone ID** | For example `Z0123456789ABCDEF` |
-| **Domain name** | Platforma endpoint, for example `platforma.example.com` |
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| **Domain name** | | Platforma endpoint, for example `platforma.example.com`. Required. |
+| Route53 hosted zone ID | *(empty)* | For example `Z0123456789ABCDEF`. Required unless you give a certificate ARN. |
+| Existing ACM certificate ARN | *(empty)* | A certificate in this region that covers the domain name. Empty: the stack creates one. |
+| Load balancer scheme | `internet-facing` | `internal`: the load balancer gets addresses in the private subnets. |
 
-The stack requests an ACM certificate and validates it with a DNS record in the hosted zone. IP addresses and self-signed certificates do not work with the Desktop App.
+By default, the stack requests an ACM certificate and validates it with a DNS record in the hosted zone. External DNS then creates the record for the domain name. IP addresses and self-signed certificates do not work with the Desktop App.
+
+#### Internal load balancer and your own DNS
+
+Use this when Platforma must not be reachable from the internet, or when you cannot use a Route53 zone. For example, your company gives you a wildcard certificate and creates DNS records itself.
+
+This makes only the load balancer private. It is not an installation without internet access:
+
+- The EKS API endpoint stays public (and private). The deployer CodeBuild projects reach the cluster through the public endpoint.
+- The nodes in the private subnets need outbound access to the internet for AWS APIs and container images, through a NAT gateway or VPC endpoints. A new VPC gets a NAT gateway; with an existing VPC, you provide it.
+
+1. Set **Load balancer scheme** to `internal`. The load balancer gets addresses in the three private subnets. With an existing VPC, these are the subnets in **Private subnet IDs**, and they need no extra tags. The stack needs no public subnet IDs.
+2. Set **Existing ACM certificate ARN** to a certificate that covers the domain name, for example a certificate for `*.example.com` when the domain name is `platforma.example.com`.
+3. Leave **Route53 hosted zone ID** empty. The stack then installs no External DNS. It creates no certificate, because you gave one in step 2.
+4. After the stack is created, create a DNS record for the domain name that points to the DNS name of the load balancer. You find the load balancer in the EC2 console under **Load Balancers**: its tag `elbv2.k8s.aws/cluster` is the cluster name. `kubectl get ingress -n <Platforma namespace>` also shows its DNS name.
+
+Users reach Platforma only from the VPC and the networks connected to it, for example over a VPN. The Desktop App uploads and downloads files directly to and from the S3 bucket, so users' computers must also reach Amazon S3 in the stack's region.
+
+A change of **Load balancer scheme** on an existing stack replaces the load balancer, and the new one has a new DNS name. Update your DNS record after such a stack update.
 
 ![CloudFormation parameters — networking and DNS/TLS](images/cf-parameters-2.png)
 

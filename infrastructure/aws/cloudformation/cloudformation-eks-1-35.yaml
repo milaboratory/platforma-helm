@@ -117,9 +117,9 @@ Metadata:
       VpcId:
         default: VPC ID (leave empty to create new)
       PrivateSubnetIds:
-        default: Private subnet IDs (3, one per AZ)
+        default: Private subnet IDs (2 or 3, one per AZ)
       PublicSubnetIds:
-        default: Public subnet IDs (3, one per AZ)
+        default: Public subnet IDs (2 or 3, one per AZ)
       VpcCidr:
         default: VPC CIDR (new VPC only)
       DeploymentSize:
@@ -622,9 +622,9 @@ Parameters:
 
   # --- Networking ---
   # CloudFormation cannot query subnets from a VPC — you must provide them.
-  # Exactly 3 subnets (one per AZ) are required because:
-  #   - EFS creates one mount target per subnet for HA access
-  #   - EKS distributes nodes across AZs for availability
+  # A new VPC gets 3 subnets of each kind. An existing VPC gives 2 or 3:
+  #   - EKS and an ALB need subnets in at least 2 Availability Zones
+  #   - EFS creates one mount target per subnet, and allows one per AZ
   #   - Each subnet must be in a different Availability Zone
   VpcId:
     Type: String
@@ -637,23 +637,25 @@ Parameters:
 
   PrivateSubnetIds:
     Type: CommaDelimitedList
-    # Default must be ',,' (two commas) so the list always has 3 elements.
-    # CloudFormation validates !Select expressions in all conditional branches,
-    # even those not taken — fewer than 3 elements causes an out-of-bounds error.
+    # Default must be ',,' (two commas) so that !Select [0] and !Select [1]
+    # find an element. CloudFormation validates !Select expressions in all
+    # conditional branches, even those not taken. Index 2 is taken from a
+    # padded list (see HasThirdPrivateSubnet), so 2 subnets are enough.
     Default: ',,'
     Description: >
-      Comma-separated list of exactly 3 existing private subnet IDs (one per AZ).
+      Comma-separated list of 2 or 3 existing private subnet IDs, each in a
+      different AZ.
       Required if VpcId is provided. Leave empty when creating a new VPC.
       Note: the default ',,' is a CloudFormation workaround, not a typo.
 
   PublicSubnetIds:
     Type: CommaDelimitedList
-    # Default must be ',,' (two commas) so the list always has 3 elements.
-    # CloudFormation validates !Select expressions in all conditional branches,
-    # even those not taken — fewer than 3 elements causes an out-of-bounds error.
+    # Default ',,' (two commas): with no public subnets, !Select [0] in
+    # HasPublicSubnets still finds an element.
     Default: ',,'
     Description: >
-      Comma-separated list of exactly 3 existing public subnet IDs (one per AZ).
+      Comma-separated list of 2 or 3 existing public subnet IDs, each in a
+      different AZ.
       Required for ALB/NLB when using existing VPC. Leave empty when creating
       new VPC. Note: the default ',,' is a CloudFormation workaround, not a typo.
 
@@ -704,7 +706,9 @@ Parameters:
       this AZ so the backend node can always attach these volumes. For new
       deployments the default (a) is correct. For existing deployments, set this
       to match the AZ where your platforma-database PV resides (e.g. if volumes
-      are in eu-west-1b, choose "b").
+      are in eu-west-1b, choose "b"). With an existing VPC, a, b and c pick
+      the first, second and third subnet in PrivateSubnetIds; with two
+      subnets, choose a or b.
 
   # --- Storage ---
   S3BucketName:
@@ -800,7 +804,7 @@ Mappings:
     EKS:
       Version: "1.35"
     Platforma:
-      Version: "5.1.4"
+      Version: "5.1.6"
   # Git and the production S3 object share this unversioned /assets prefix, so
   # a deployer left on the default reads the same files this repo holds. The
   # preview publish job writes a TTL'd copy under pr/<version>/ and points a
@@ -1010,6 +1014,12 @@ Conditions:
   S3IntelligentTieringEnabled: !Equals [!Ref S3IntelligentTiering, 'true']
   HasJobsPolicyArns: !Not [!Equals [!Join ['', !Ref JobsPolicyArns], '']]
   HasPublicSubnets: !Not [!Equals [!Select [0, !Ref PublicSubnetIds], '']]
+  # An existing VPC gives 2 or 3 private subnets. CloudFormation validates
+  # !Select in every branch, so index 2 comes from the list padded with two
+  # empty elements: 'a,b' becomes 'a,b,,', and its index 2 is ''.
+  HasThirdPrivateSubnet: !Or
+    - !Condition CreateNewVpc
+    - !Not [!Equals [!Select [2, !Split [',', !Join [',', [!Join [',', !Ref PrivateSubnetIds], '', '']]]], '']]
   GpuEnabled: !Equals [!Ref EnableGpu, 'true']
   # The two largest batch tiers (96c/768g, 128c/1024g) are offered only on
   # large/xlarge. EKS rejects MaxSize 0, so the node groups are omitted
@@ -1204,8 +1214,8 @@ Rules:
     Assertions:
       - Assert: !Not [!Contains [!Ref PrivateSubnetIds, '']]
         AssertDescription: >
-          PrivateSubnetIds requires exactly 3 subnet IDs when using an existing VPC.
-          Provide 3 comma-separated private subnet IDs (one per AZ).
+          PrivateSubnetIds requires 2 or 3 subnet IDs when using an existing VPC.
+          Provide 2 or 3 comma-separated private subnet IDs, each in a different AZ.
   # The stack validates the certificate it creates in the hosted zone, so a
   # stack without a zone must bring its own certificate.
   CertificateArnRequiredWithoutZone:
@@ -1503,12 +1513,8 @@ Resources:
             - !Ref PublicSubnet3
           - !If
             - HasPublicSubnets
-            - - !Select [0, !Ref PrivateSubnetIds]
-              - !Select [1, !Ref PrivateSubnetIds]
-              - !Select [2, !Ref PrivateSubnetIds]
-              - !Select [0, !Ref PublicSubnetIds]
-              - !Select [1, !Ref PublicSubnetIds]
-              - !Select [2, !Ref PublicSubnetIds]
+            # The private subnets, then the public ones: 2 or 3 of each.
+            - !Split [',', !Join [',', [!Join [',', !Ref PrivateSubnetIds], !Join [',', !Ref PublicSubnetIds]]]]
             - !Ref PrivateSubnetIds
         EndpointPublicAccess: true
         EndpointPrivateAccess: true
@@ -2258,7 +2264,9 @@ Resources:
       Subnets: !If
         - CreateNewVpc
         - - !If [SystemAZa, !Ref PrivateSubnet1, !If [SystemAZb, !Ref PrivateSubnet2, !Ref PrivateSubnet3]]
-        - - !If [SystemAZa, !Select [0, !Ref PrivateSubnetIds], !If [SystemAZb, !Select [1, !Ref PrivateSubnetIds], !Select [2, !Ref PrivateSubnetIds]]]
+        # c is the third subnet. The padded list keeps index 2 valid when an
+        # existing VPC gives two subnets (see HasThirdPrivateSubnet).
+        - - !If [SystemAZa, !Select [0, !Ref PrivateSubnetIds], !If [SystemAZb, !Select [1, !Ref PrivateSubnetIds], !Select [2, !Split [',', !Join [',', [!Join [',', !Ref PrivateSubnetIds], '', '']]]]]]
       LaunchTemplate:
         Id: !Ref SmallNodeLaunchTemplate
         Version: !GetAtt SmallNodeLaunchTemplate.LatestVersionNumber
@@ -2295,7 +2303,9 @@ Resources:
       Subnets: !If
         - CreateNewVpc
         - - !If [SystemAZa, !Ref PrivateSubnet1, !If [SystemAZb, !Ref PrivateSubnet2, !Ref PrivateSubnet3]]
-        - - !If [SystemAZa, !Select [0, !Ref PrivateSubnetIds], !If [SystemAZb, !Select [1, !Ref PrivateSubnetIds], !Select [2, !Ref PrivateSubnetIds]]]
+        # c is the third subnet. The padded list keeps index 2 valid when an
+        # existing VPC gives two subnets (see HasThirdPrivateSubnet).
+        - - !If [SystemAZa, !Select [0, !Ref PrivateSubnetIds], !If [SystemAZb, !Select [1, !Ref PrivateSubnetIds], !Select [2, !Split [',', !Join [',', [!Join [',', !Ref PrivateSubnetIds], '', '']]]]]]
       LaunchTemplate:
         Id: !Ref SmallNodeLaunchTemplate
         Version: !GetAtt SmallNodeLaunchTemplate.LatestVersionNumber
@@ -4794,7 +4804,7 @@ Resources:
       - PlatformaNodeGroupV1
       - EfsMountTarget1
       - EfsMountTarget2
-      - EfsMountTarget3
+      - EfsMountTargetsReady
       - S3Bucket
     Properties:
       ServiceToken: !GetAtt TriggerHelmDeployFunction.Arn
@@ -4950,13 +4960,23 @@ Resources:
       SecurityGroups:
         - !Ref EfsSecurityGroup
 
+  # Only with a third subnet: EFS allows one mount target per AZ.
   EfsMountTarget3:
     Type: AWS::EFS::MountTarget
+    Condition: HasThirdPrivateSubnet
     Properties:
       FileSystemId: !Ref EfsFileSystem
-      SubnetId: !If [CreateNewVpc, !Ref PrivateSubnet3, !Select [2, !Ref PrivateSubnetIds]]
+      SubnetId: !If [CreateNewVpc, !Ref PrivateSubnet3, !Select [2, !Split [',', !Join [',', [!Join [',', !Ref PrivateSubnetIds], '', '']]]]]
       SecurityGroups:
         - !Ref EfsSecurityGroup
+
+  # DependsOn cannot name a resource that a condition leaves out. This handle
+  # refers to EfsMountTarget3 only when it exists, so a resource that depends
+  # on the handle waits for every mount target.
+  EfsMountTargetsReady:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      ThirdMountTarget: !If [HasThirdPrivateSubnet, !Ref EfsMountTarget3, '']
 
   # ---------------------------------------------------------------------------
   # 7. Storage — S3 bucket (primary storage)

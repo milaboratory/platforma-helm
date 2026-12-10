@@ -71,7 +71,7 @@ Enter a **stack name** (for example `platforma-prod`). The parameter description
 |-----------|---------|-------------|
 | Cluster name | `platforma-cluster` | EKS cluster name |
 | Platforma namespace | `platforma` | Kubernetes namespace for Platforma, the controllers and the IRSA trust policies |
-| System node AZ | `a` | AZ suffix for the system and Platforma backend nodes. The database and log EBS volumes are zonal. On an existing deployment, set it to the AZ of the `platforma-database` PV. |
+| System node AZ | `a` | AZ suffix for the system and Platforma backend nodes. The database and log EBS volumes are zonal. On an existing deployment, set it to the AZ of the `platforma-database` PV. With an existing VPC, `a`, `b` and `c` pick the first, second and third of **Private subnet IDs**. With two subnets, use `a` or `b`. |
 
 ![CloudFormation parameters — cluster](images/cf-parameters-1.png)
 
@@ -80,8 +80,8 @@ Enter a **stack name** (for example `platforma-prod`). The parameter description
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | VPC ID | *(empty = create new)* | Or an existing VPC ID |
-| Private subnet IDs | `,,` | Exactly 3 private subnets (one per AZ), required with an existing VPC. **Do not clear the `,,` placeholder** when creating a new VPC. |
-| Public subnet IDs | `,,` | Exactly 3 public subnets for the ALB, required with an existing VPC unless the load balancer is internal. Same placeholder rule. |
+| Private subnet IDs | `,,` | 2 or 3 private subnets, each in a different AZ, required with an existing VPC. **Do not clear the `,,` placeholder** when creating a new VPC. |
+| Public subnet IDs | `,,` | 2 or 3 public subnets for the ALB, each in a different AZ, required with an existing VPC unless the load balancer is internal. Same placeholder rule. |
 | VPC CIDR | `10.0.0.0/16` | CIDR for a new VPC. Ignored with an existing VPC. |
 
 ### DNS / TLS
@@ -104,7 +104,7 @@ This makes only the load balancer private. It is not an installation without int
 - The EKS API endpoint stays public (and private). The deployer CodeBuild projects reach the cluster through the public endpoint.
 - The nodes in the private subnets need outbound access to the internet for AWS APIs and container images, through a NAT gateway or VPC endpoints. A new VPC gets a NAT gateway; with an existing VPC, you provide it.
 
-1. Set **Load balancer scheme** to `internal`. The load balancer gets addresses in the three private subnets. With an existing VPC, these are the subnets in **Private subnet IDs**, and they need no extra tags. The stack needs no public subnet IDs.
+1. Set **Load balancer scheme** to `internal`. The load balancer gets addresses in the private subnets. With an existing VPC, these are the subnets in **Private subnet IDs**, and they need no extra tags. The stack needs no public subnet IDs.
 2. Set **Existing ACM certificate ARN** to a certificate that covers the domain name, for example a certificate for `*.example.com` when the domain name is `platforma.example.com`.
 3. Leave **Route53 hosted zone ID** empty. The stack then installs no External DNS. It creates no certificate, because you gave one in step 2.
 4. After the stack is created, create a DNS record for the domain name that points to the DNS name of the load balancer. You find the load balancer in the EC2 console under **Load Balancers**: its tag `elbv2.k8s.aws/cluster` is the cluster name. `kubectl get ingress -n <Platforma namespace>` also shows its DNS name.

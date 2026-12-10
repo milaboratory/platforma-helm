@@ -880,6 +880,13 @@ jobs:
   # kueue.imagePullMaxRetries plus one while that deprecated value is set.
   # maxInfraJobAttempts: 3
 
+  # -- How long a job may run once its software started when its block sets no
+  # time limit of its own. Past the limit the job is stopped and the run is
+  # reported as TimeIsUp, which a block may handle with a fallback. A block's own
+  # limit always wins. A Go duration ("30h", "90m"); "0" disables the default.
+  # Unset: the backend default, 30h.
+  # defaultTimeLimit: 30h
+
   # -- Scratch (temporary) disk space for job commands.
   #
   # A block asks for scratch space with `scratchFreeSpace` in its exec resources.

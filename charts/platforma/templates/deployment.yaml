@@ -263,6 +263,9 @@ spec:
             {{- if hasKey .Values.jobs "maxInfraJobAttempts" }}
             - "--runner-max-infra-job-attempts={{ .Values.jobs.maxInfraJobAttempts }}"
             {{- end }}
+            {{- if hasKey .Values.jobs "defaultTimeLimit" }}
+            - "--runner-default-time-limit={{ .Values.jobs.defaultTimeLimit }}"
+            {{- end }}
             - "--runner-enable-docker"
             # GPU availability (K8s never auto-probes; explicit on/off based on the GPU pool).
             # When GPU is enabled, --runner-gpu-max-vram-request is required by the

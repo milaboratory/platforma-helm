@@ -861,7 +861,13 @@ jobs:
       # preemptions and exit codes from Kubernetes. false is the escape hatch:
       # the watch reads the AppWrapper only, as before. Then a GPU job with no
       # GPU node is found only at the end of the AppWrapper warmup period, and
-      # a GPU image pull failure is reported as notScheduled.
+      # a GPU image pull failure is reported as notScheduled. The hatch has no
+      # runSpan, so the time limit of k8s jobs is not enforced.
+      # The hatch is TEMPORARY: a safety switch for the transition period only.
+      # While it exists, runSpan stays optional in the watch config, and that is
+      # the only reason. When the hatch is dropped, runSpan and the
+      # timer == 'run' rule become mandatory, and the backend refuses at start a
+      # watch config without them.
       enabled: true
   # -- Secret mounted into every job pod
   # Contains credentials jobs need at runtime (license key, etc.).

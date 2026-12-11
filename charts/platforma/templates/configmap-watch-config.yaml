@@ -19,12 +19,20 @@
 # The run timer: Go sums the runSpan of the pod against the time limit of the
 # run command and, at the limit, evaluates the rules with timer == 'run'.
 #
+# The timers are mandatory: the backend refuses at start a watch config with
+# runSpan and no final rule on timer == 'run', and one with a GPU schedule
+# timeout and no final rule on timer == 'schedule'.
+#
 # jobs.watch.podSource.enabled=false is the escape hatch: no pod source, only
 # AppWrapper rules, as the watch before the pod source. GPU jobs then keep the schedule
 # timeout through AppWrapper-only rules, with one gap: an admitted GPU job with
 # no GPU node is detected only when the warmup period ends, and a GPU image
 # pull failure is reported as notScheduled. The hatch has no runSpan: the time
-# limit of the run command is not enforced.
+# limit of the run command is not enforced, and the backend only warns.
+# The hatch is TEMPORARY, a safety switch for the transition period only. While
+# it exists, runSpan stays optional, and that is the only reason. When the
+# hatch is dropped, runSpan and the timer == 'run' rule become mandatory, and a
+# watch config without them is refused at start.
 # =============================================================================
 {{- $podSource := include "platforma.jobWatch.podSourceEnabled" . }}
 apiVersion: v1

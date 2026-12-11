@@ -16,11 +16,15 @@
 # (a direct read of the pod) and holdFor on the AppWrapper rules give the pod
 # verdict priority.
 #
+# The run timer: Go sums the runSpan of the pod against the time limit of the
+# run command and, at the limit, evaluates the rules with timer == 'run'.
+#
 # jobs.watch.podSource.enabled=false is the escape hatch: no pod source, only
 # AppWrapper rules, as the watch before the pod source. GPU jobs then keep the schedule
 # timeout through AppWrapper-only rules, with one gap: an admitted GPU job with
 # no GPU node is detected only when the warmup period ends, and a GPU image
-# pull failure is reported as notScheduled.
+# pull failure is reported as notScheduled. The hatch has no runSpan: the time
+# limit of the run command is not enforced.
 # =============================================================================
 {{- $podSource := include "platforma.jobWatch.podSourceEnabled" . }}
 apiVersion: v1
@@ -54,9 +58,33 @@ data:
             concat(resource?.status?.containerStatuses ?? [], resource?.status?.initContainerStatuses ?? [])
           name: ".name"
           requireNamesInJobTemplate: [main]
+          # When the command ran: the run timer sums it against the time limit
+          # of the run command. "?? status?.[0]" is the legacy
+          # exec-<job name> container, as in pod-main-exited.
+          runSpan: |
+            let container = main ?? status?.[0];
+            container?.state?.running != nil ? {"startedAt": container.state.running.startedAt} :
+            container?.state?.terminated?.startedAt != nil ?
+              {"startedAt": container.state.terminated.startedAt, "finishedAt": container.state.terminated.finishedAt} :
+            nil
     {{- end }}
     rules:
     {{- if $podSource }}
+      # ---- run timer (jobs with a time limit; Go starts it) -------------------
+      # The run time of the command reached its limit. The stop signal and the
+      # exit code it gives come after; this verdict wins over them.
+      - name: time-is-up
+        when: "timer == 'run'"
+        final: true
+        verdict: |
+          {
+            "status": "failed",
+            "kind": "timeIsUp",
+            "message": "The command ran past its time limit and was stopped. " +
+              "This usually means the step needs more time than it was given to process the input data. " +
+              "Try increasing the time limit for this analysis step, or use a fallback with a longer limit, then run it again."
+          }
+
       # ---- schedule timer (GPU jobs only; Go starts it) -----------------------
       - name: schedule-timeout-pod-unscheduled
         when: |

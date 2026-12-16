@@ -568,6 +568,10 @@ spec:
           volumeMounts:
             - name: database
               mountPath: {{ include "platforma.path.database" . }}
+            - name: snapshot-dump
+              mountPath: {{ include "platforma.path.database" . }}-snapshot-dump
+            - name: restore-lock
+              mountPath: {{ include "platforma.path.database" . }}-restore-lock
             - name: workspace
               mountPath: /data/workspace
             - name: main-storage
@@ -626,6 +630,11 @@ spec:
         - name: database
           persistentVolumeClaim:
             claimName: {{ include "platforma.databasePvcName" . }}
+        # The backend derives these two folders from --db-dir and cannot create them in root-owned /data.
+        - name: snapshot-dump
+          emptyDir: {}
+        - name: restore-lock
+          emptyDir: {}
         - name: workspace
           persistentVolumeClaim:
             claimName: {{ include "platforma.workspacePvcName" . }}

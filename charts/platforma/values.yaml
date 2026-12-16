@@ -377,6 +377,11 @@ storage:
     size: 20Gi
     storageClass: ""
     existingClaim: ""
+    # -- Folder of the database inside its volume. Empty: the root of the volume.
+    # A restore from a snapshot needs a folder here: the root of a new volume can
+    # hold lost+found, and the backend cannot write its lock file beside the volume.
+    # A change on an existing instance starts it with an empty database.
+    subfolder: ""
 
   # -- Shared workspace for jobs (RWX required)
   # Configure exactly ONE option. Block storage (EBS, PD) is NOT supported —
@@ -710,6 +715,10 @@ app:
   # See: https://kubernetes.io/docs/concepts/services-networking/service/#application-protocol
   serviceAppProtocols: {}
   #  grpc: "kubernetes.io/h2c"
+
+  # -- Time for the backend to become ready before Kubernetes restarts it. A restore
+  # from a snapshot runs inside this time.
+  startupTimeoutSeconds: 1800
 
   # -- Pod resources
   resources:

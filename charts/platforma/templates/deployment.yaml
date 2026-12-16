@@ -192,7 +192,7 @@ spec:
             - "--monitoring-ip=0.0.0.0"
             # Storage paths
             - "--main-root=/data/main"
-            - "--db-dir=/data/database"
+            - "--db-dir={{ include "platforma.path.database" . }}{{ with .Values.storage.database.subfolder }}/{{ . }}{{ end }}"
             - "--work-dir={{ include "platforma.path.workStorage" . }}"
             - "--packages-dir=/data/workspace/packages"
             - "--use-symlinks=never"
@@ -548,7 +548,7 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 3
             timeoutSeconds: 5
-            failureThreshold: 600
+            failureThreshold: {{ div (.Values.app.startupTimeoutSeconds | default 1800) 3 }}
           livenessProbe:
             grpc:
               port: 6345

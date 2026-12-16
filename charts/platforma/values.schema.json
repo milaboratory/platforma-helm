@@ -574,6 +574,9 @@
         "database": {
           "type": "object",
           "properties": {
+            "subfolder": {
+              "type": "string"
+            },
             "size": {
               "type": "string"
             },
@@ -1148,6 +1151,10 @@
     "app": {
       "type": "object",
       "properties": {
+        "startupTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 3
+        },
         "resources": {
           "type": "object",
           "properties": {
